@@ -241,8 +241,9 @@ fn pulse(state: &State, look: &Look) -> El {
         alive: state.core.pulse.running > 0,
     };
     let theme = &look.theme;
-    let figure = line("", type_::NUMBER, theme.ink).live_text_reflow(&flow.speed[0]);
-    let unit = line("", type_::SECOND, theme.ink_soft).live_text_reflow(&flow.speed[1]);
+    let [number, unit] = &flow.speed;
+    let number = number.told(line("", type_::NUMBER, theme.ink));
+    let unit = unit.told(line("", type_::SECOND, theme.ink_soft));
     beside(space::SNUG)
         .key("rail/pulse")
         .w_full()
@@ -257,7 +258,7 @@ fn pulse(state: &State, look: &Look) -> El {
             beside(space::TIGHT)
                 .instant_changes()
                 .items_baseline()
-                .child(figure.shrink_by(0.0))
+                .child(number.shrink_by(0.0))
                 .child(unit),
         )
 }

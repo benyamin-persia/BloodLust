@@ -13,6 +13,7 @@ use crate::drag::{self, Way};
 use crate::figures;
 use crate::keys::Command;
 use crate::list::{Filter, is_measured};
+use crate::moves::Word;
 use crate::rail::sign_named;
 use crate::words;
 
@@ -74,9 +75,8 @@ fn row(state: &State, look: &Look, download: &Download) -> El {
     let name = line(&*download.name, type_::NAME, theme.title)
         .help_when_truncated(&*download.name)
         .grow(1.0);
-    let share = uncut("", type_::NAME, theme.ink)
-        .live_text_reflow(&own.percent)
-        .a11y_hidden();
+    let share = uncut("", type_::NAME, theme.ink).a11y_hidden();
+    let share = own.percent.told(share);
     let above = beside(space::GAP)
         .child(name)
         .child(share)
@@ -86,7 +86,7 @@ fn row(state: &State, look: &Look, download: &Download) -> El {
         Some(fault) => line(&*fault.title, type_::SECOND, theme.wound),
         None => line(status, type_::SECOND, theme.ink_soft),
     };
-    let quiet = |text| uncut("", type_::SECOND, theme.ink_soft).live_text_reflow(text);
+    let quiet = |word: &Word| word.told(uncut("", type_::SECOND, theme.ink_soft));
     let narrow = look.width < 560.0;
     let below = beside(space::WIDE)
         .a11y_hidden()

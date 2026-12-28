@@ -120,8 +120,8 @@ fn speed(state: &State, look: &Look) -> El {
     at(ORB)
         .inert()
         .instant_changes()
-        .child(uncut("", type_::NAME, theme.title).live_text_reflow(number))
-        .child(uncut("", type_::META, theme.ink).live_text_reflow(unit))
+        .child(number.told(uncut("", type_::NAME, theme.title)))
+        .child(unit.told(uncut("", type_::META, theme.ink)))
 }
 
 /// How many run, if any do.

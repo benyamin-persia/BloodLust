@@ -13,7 +13,7 @@ use crate::app::{self, State};
 use crate::drag::{self, Way};
 use crate::figures;
 use crate::list::{Sort, is_measured};
-use crate::moves::Move;
+use crate::moves::{Move, Word};
 use crate::words::status;
 
 const HIGH: f32 = 32.0;
@@ -256,8 +256,8 @@ fn cell(
 ) -> El {
     let theme = &look.theme;
     let quiet = |text: &str| line(text, type_::SECOND, theme.ink_soft).help_when_truncated(text);
-    let live = |text| {
-        let text = uncut("", type_::SECOND, theme.ink_soft).live_text_reflow(text);
+    let live = |word: &Word| {
+        let text = word.told(uncut("", type_::SECOND, theme.ink_soft));
         rune::row().justify_end().child(text)
     };
     match column {
@@ -291,7 +291,7 @@ fn cell(
 fn progress(state: &State, look: &Look, download: &Download, own: &Move) -> El {
     /// Room for "100 %".
     const SHARE: f32 = 42.0;
-    let share = uncut("", type_::SECOND, look.theme.ink).live_text_reflow(&own.percent);
+    let share = own.percent.told(uncut("", type_::SECOND, look.theme.ink));
     let share = rune::row()
         .w(SHARE)
         .shrink_by(0.0)

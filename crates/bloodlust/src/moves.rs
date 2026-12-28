@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bloodlust_art::{Look, Samples, Slice, SliceState, Slices, Tide, pour};
 use bloodlust_link::protocol::{Beat, Detail, Download, Id, PartState, Pulse, Status};
-use rune::{Live, LiveText};
+use rune::{El, Live, LiveText, Transition};
 
 use crate::figures::{self, Units};
 
@@ -47,27 +47,62 @@ impl Sight {
     }
 }
 
+/// A text that changes without a view.
+#[derive(Debug)]
+pub(crate) struct Word {
+    /// Apart from the others in the same row.
+    name: &'static str,
+    text: LiveText,
+    /// How often it has changed.
+    turn: Cell<u32>,
+}
+
+impl Word {
+    fn new(name: &'static str, text: &str) -> Self {
+        Self {
+            name,
+            text: LiveText::new(text),
+            turn: Cell::new(0),
+        }
+    }
+
+    fn set(&self, text: impl Into<Arc<str>>) {
+        if self.text.set(text) {
+            self.turn.set(self.turn.get().wrapping_add(1));
+        }
+    }
+
+    /// The element says it from now on. After a change it is another one for the next view: Rune
+    /// measures a text anew when it differs from that of the last view, and "0" that was "5.8"
+    /// between two views would keep the room of "5.8". The new one is there at once.
+    pub(crate) fn told(&self, el: El) -> El {
+        el.key(format!("{}/{}", self.name, self.turn.get()))
+            .transition(Transition::none())
+            .live_text_reflow(&self.text)
+    }
+}
+
 /// The numbers of one download.
 #[derive(Debug)]
 pub(crate) struct Move {
     /// How much is there, from 0 to 1.
     pub(crate) share: Live<f32>,
     /// "1.2 GB of 4.0 GB"
-    pub(crate) amount: LiveText,
-    pub(crate) percent: LiveText,
-    pub(crate) speed: LiveText,
+    pub(crate) amount: Word,
+    pub(crate) percent: Word,
+    pub(crate) speed: Word,
     /// "3 min left"
-    pub(crate) left: LiveText,
+    pub(crate) left: Word,
 }
 
 impl Move {
     fn new(download: &Download, beat: Option<&Beat>, units: Units) -> Self {
         let new = Self {
             share: Live::new(0.0),
-            amount: LiveText::new(""),
-            percent: LiveText::new(""),
-            speed: LiveText::new(""),
-            left: LiveText::new(""),
+            amount: Word::new("amount", ""),
+            percent: Word::new("percent", ""),
+            speed: Word::new("speed", ""),
+            left: Word::new("left", ""),
         };
         // Whatever the first number is, it is there at once.
         new.set(download, beat, units, 0.0);
@@ -130,9 +165,9 @@ pub(crate) struct Flow {
     pub(crate) pace: Live<f32>,
     pub(crate) trace: Samples,
     /// The number and its unit.
-    pub(crate) speed: [LiveText; 2],
+    pub(crate) speed: [Word; 2],
     /// "3 min left"
-    pub(crate) left: LiveText,
+    pub(crate) left: Word,
     best: f32,
 }
 
@@ -146,8 +181,8 @@ impl Default for Moves {
                 reach: Live::new([0.0, 0.0]),
                 pace: Live::new(0.0),
                 trace: Samples::new(SAMPLES),
-                speed: [LiveText::new("0"), LiveText::new("B/s")],
-                left: LiveText::new(""),
+                speed: [Word::new("number", "0"), Word::new("unit", "B/s")],
+                left: Word::new("left", ""),
                 best: LEAST_BEST,
             },
             tide: Tide::default(),
@@ -377,11 +412,15 @@ mod tests {
         let all = all(download(1, 500, Some(1000)));
         moves.pulse(&pulse, &all, UNITS);
         assert!((row.share.get() - 0.5).abs() < 1e-6);
-        assert!(!row.speed.get().is_empty() && !row.left.get().is_empty());
+        assert!(!row.speed.text.get().is_empty() && !row.left.text.get().is_empty());
 
         moves.pulse(&Pulse::default(), &all, UNITS);
-        assert_eq!(&*row.speed.get(), "", "a speed that is over is not shown");
-        assert!(row.speed.get().is_empty() && row.left.get().is_empty());
+        assert_eq!(
+            &*row.speed.text.get(),
+            "",
+            "a speed that is over is not shown"
+        );
+        assert!(row.speed.text.get().is_empty() && row.left.text.get().is_empty());
         assert!((row.share.get() - 0.5).abs() < 1e-6, "what is there stays");
     }
 
@@ -426,7 +465,7 @@ mod tests {
     fn a_stream_is_measured_by_the_guess_in_its_beat() {
         let mut moves = Moves::default();
         let row = moves.of(&download(1, 0, None), UNITS);
-        assert!(row.percent.get().is_empty());
+        assert!(row.percent.text.get().is_empty());
         let pulse = Pulse {
             beats: vec![beat(1, 250, Some(1000))],
             ..Pulse::default()

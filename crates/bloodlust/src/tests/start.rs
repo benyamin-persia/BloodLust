@@ -1,6 +1,8 @@
 //! The first download starts and the last one ends, looked at frame by frame. What the core says
 //! comes as in the program, with its motion.
 
+use std::collections::HashMap;
+
 use bloodlust_link::protocol::{Beat, Download, Event, Id, Pulse, Status};
 use rune::ElementInfo;
 
@@ -59,9 +61,9 @@ fn texts(hands: &Hands, key: &str) -> Vec<ElementInfo> {
     all
 }
 
-/// Where the text ends for the eye: it is written whole, however wide its box is by now.
-fn end(el: &ElementInfo) -> f32 {
-    el.rect[0] + el.target[2]
+/// How wide the text is for the eye: it is written whole, however wide its box is by now.
+fn wide(el: &ElementInfo) -> f32 {
+    el.text_size.unwrap()[0]
 }
 
 /// One number with its unit beside it, and one line of words under them.
@@ -83,7 +85,7 @@ fn is_whole(hands: &Hands, when: &str) {
     for tab in texts(hands, "#!hunt%2Ffilter") {
         assert!((tab.rect[2] - tab.target[2]).abs() < 0.5, "{when}: {tab:?}");
     }
-    let gap = unit.rect[0] - end(number);
+    let gap = unit.rect[0] - (number.rect[0] + wide(number));
     assert!((4.0..=12.0).contains(&gap), "{when}, {gap}: {told:?}");
     let under = words.rect[1] - (number.rect[1] + number.rect[3]);
     assert!((-0.5..=8.0).contains(&under), "{when}, {under}: {told:?}");
@@ -186,5 +188,83 @@ fn what_is_in_a_row_that_moves_goes_with_it() {
             assert!(same, "{scene}: {before:?} {now:?}");
         }
         assert!(moved > 0);
+    }
+}
+
+/// Status and pulse come in any order, in one frame or in several, and other pulses between them.
+const ORDERS: [&[&str]; 6] = [
+    &["status", "pulse"],
+    &["pulse", "status"],
+    &["status", "frame", "pulse"],
+    &["pulse", "frame", "status"],
+    &["status", "rest", "pulse"],
+    &["pulse", "rest", "status"],
+];
+
+/// The room of a text below an element, by the element and the text.
+type Rooms = HashMap<(String, String), f32>;
+
+/// Numbers and their units have their own size, or stand in cells that keep theirs.
+fn has_its_room(hands: &Hands, rooms: &mut Rooms, when: &str) {
+    for el in hands.0.elements() {
+        // Names and words take the room that is left beside them.
+        let own = ["#!rail%2Fpulse", "#!hunt%2Ftold"];
+        let own = !el.truncate || el.path.split('/').any(|part| own.contains(&part));
+        let (Some(text), true) = (&el.text, own && el.role == "text" && !el.exiting) else {
+            continue;
+        };
+        let (path, room) = (&el.path, el.target[2]);
+        assert!(wide(&el) < room + 0.5, "{when}: {text:?} in {room}, {path}");
+        let place = path.rsplit_once('/').map_or("", |(place, _)| place);
+        let first = *rooms.entry((place.into(), text.clone())).or_insert(room);
+        let same = (first - room).abs() < 0.5;
+        assert!(same, "{when}: {text:?} in {room}, not {first}, {path}");
+    }
+}
+
+/// The view may come to a text that it has said before, while the window said another one meanwhile.
+#[test]
+fn a_number_takes_its_own_room_in_whatever_order_it_changes() {
+    for name in [
+        "hunt-alone",
+        "table",
+        "grid",
+        "details",
+        "crypt",
+        "familiar",
+    ] {
+        let mut hands = match name {
+            "familiar" => familiar_with("hunt-alone"),
+            _ => Hands::on(name, LARGE),
+        };
+        hands.0.update(|state, _| nothing_runs(state));
+        hands.pass();
+        let mut rooms = Rooms::new();
+        let status = |on| if on { Status::Running } else { Status::Paused };
+        let ways = ORDERS.iter().flat_map(|order| {
+            let speeds = [0, 5_800_000, 1_300_000].into_iter();
+            speeds.flat_map(move |speed| [(order, speed, true), (order, speed, false)])
+        });
+        for (order, speed, on) in ways {
+            for step in *order {
+                match *step {
+                    "status" => becomes(&hands, 1, status(on)),
+                    "pulse" if on => runs(&hands, 1, speed),
+                    "pulse" => hear(&hands, Event::Pulse(Pulse::default())),
+                    "frame" => {
+                        hands.0.frame(FRAME);
+                    }
+                    _ => hands.pass(),
+                }
+            }
+            hands.pass();
+            let when = format!("{name}, {order:?}, {speed}, {on}");
+            has_its_room(&hands, &mut rooms, &when);
+            if on {
+                runs(&hands, 1, 55_000_000);
+                hands.pass();
+                has_its_room(&hands, &mut rooms, &format!("{when}, later"));
+            }
+        }
     }
 }

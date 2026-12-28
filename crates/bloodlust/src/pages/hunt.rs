@@ -81,20 +81,20 @@ fn altar(state: &State, look: &Look) -> El {
     // The beat comes and goes before them, and without keys they would change places with it. What
     // stands beside a number that gets wider moves in the same frame, or they would lie on each
     // other.
+    let [number, unit] = &flow.speed;
     let speed = beside(space::SNUG)
         .key("hunt/speed")
         .instant_changes()
         .items_baseline()
-        .child(uncut("", figure, theme.title).live_text_reflow(&flow.speed[0]))
-        .child(uncut("", type_::HEADING, theme.ink_soft).live_text_reflow(&flow.speed[1]));
+        .child(number.told(uncut("", figure, theme.title)))
+        .child(unit.told(uncut("", type_::HEADING, theme.ink_soft)));
     let runs = match (pulse.running, pulse.waiting) {
         (0, 0) => "Nothing is running".to_owned(),
         (running, 0) => format!("{running} running"),
         (running, waiting) => format!("{running} running, {waiting} waiting"),
     };
     // There is no room for both beside the buttons, and the panel has the time as well.
-    let left =
-        (!narrow).then(|| line("", type_::BODY, theme.ink_soft).live_text_reflow(&flow.left));
+    let left = (!narrow).then(|| flow.left.told(line("", type_::BODY, theme.ink_soft)));
     let told = beside(space::WIDE)
         .key("hunt/told")
         .instant_changes()

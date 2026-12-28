@@ -10,6 +10,7 @@ use rune::{Align, El, LocalTime};
 use crate::app::State;
 use crate::figures;
 use crate::keys::{Command, caps};
+use crate::moves::Word;
 use crate::words::status;
 
 /// The panel at the side of a list, where there is room for it and a person wants it.
@@ -117,7 +118,7 @@ fn about(state: &State, look: &Look, download: &Download) -> El {
         &state.moves.slices,
         space::ROSE.min(room),
     );
-    let share = uncut("", type_::NUMBER, theme.title).live_text_reflow(&own.percent);
+    let share = own.percent.told(uncut("", type_::NUMBER, theme.title));
     let share = over_all().instant_changes().center().inert().child(share);
     let window = rune::row()
         .w_full()
@@ -128,8 +129,8 @@ fn about(state: &State, look: &Look, download: &Download) -> El {
         let value = line(text, type_::BODY, theme.ink).align(Align::End);
         fact_of(look, name, value.help_when_truncated(text)).key(format!("detail/{name}"))
     };
-    let live = |name, text| {
-        let value = uncut("", type_::BODY, theme.ink).live_text_reflow(text);
+    let live = |name, word: &Word| {
+        let value = word.told(uncut("", type_::BODY, theme.ink));
         let value = value.instant_changes();
         fact_of(look, name, value).key(format!("detail/{name}"))
     };

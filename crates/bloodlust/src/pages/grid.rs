@@ -74,9 +74,8 @@ fn cell(state: &State, download: &Download, size: (f32, f32)) -> El {
         },
         GLASS,
     );
-    let share = uncut("", type_::NUMBER, theme.ink)
-        .live_text_reflow(&own.percent)
-        .a11y_hidden();
+    let share = uncut("", type_::NUMBER, theme.ink).a11y_hidden();
+    let share = own.percent.told(share);
     let head = beside(space::TIGHT)
         .w_full()
         .min_h(space::HILT / 2.0)
@@ -90,7 +89,7 @@ fn cell(state: &State, download: &Download, size: (f32, f32)) -> El {
         Some(fault) => line(&*fault.title, type_::SECOND, theme.wound),
         None => line(told, type_::SECOND, theme.ink_soft),
     };
-    let speed = uncut("", type_::SECOND, theme.ink_soft).live_text_reflow(&own.speed);
+    let speed = own.speed.told(uncut("", type_::SECOND, theme.ink_soft));
     let foot = rune::col()
         .a11y_hidden()
         .w_full()
