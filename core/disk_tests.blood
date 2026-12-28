@@ -81,6 +81,22 @@ test "a claim takes what is there, or makes a file that nobody has" {
     }
 }
 
+// Systems do not agree on what is wrong with a new file in the place of a folder, so this asks the real one.
+test "a folder that has the name is in the way like a file, on this system" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        let dir = t.path()
+        for name in ["x.bin.part", "x.bin"] { std.sys.Fs.create_dir(path_in(dir, name))? }
+        let part = path_in(dir, "x (2).bin.part")
+        let made = claim_file(Claim { folder: dir.clone(), name: "x.bin", ending: true, part: Own { path: "", sign: .Whole(0) }, whole: .None })
+        assert made is .New { part: got, .. } && got == part
+        fill(part, "text")?
+        assert place_file(part, dir, "x.bin", .None)? == "x (2).bin"
+        assert text_of(path_in(dir, "x (2).bin")) == "text"
+    }
+}
+
 test "pieces are put one behind the other, and the same one twice changes nothing" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bloodlust")?
