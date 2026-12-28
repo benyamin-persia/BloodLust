@@ -1,0 +1,130 @@
+/// What went wrong, in words that a person can use, and whether another try may help.
+namespace bloodlust_core
+
+/// What the core does after a trouble.
+@derive(std.Eq, std.Show, Copy)
+pub enum Verdict {
+    /// Try again, after `wait` seconds at least when the server has said so.
+    Again { wait: u64 }
+    /// The server has had enough of us: again, and with fewer connections.
+    Slower { wait: u64 }
+    /// Only a person can help.
+    Final
+}
+
+/// Nobody waits longer than this because a server says so.
+priv const LONGEST_WAIT: u64 = 3_600
+
+priv fn fault(kind: FaultKind, title: str, hint: str) -> Fault {
+    Fault { kind, title: title.clone(), hint: hint.clone(), detail: "" }
+}
+
+/// `there` says that a part of the file has come before, so the link has worked once.
+pub fn judge(t: Trouble, there: bool) -> (Fault, Verdict) {
+    let (fault, verdict): (Fault, Verdict) = match t.kind {
+        .Status => judge_status(t.answer, there)
+        .Changed => (changed_fault(), .Final)
+        kind => judge_kind(kind)
+    }
+    if fault.detail.is_empty() { fault.detail = plain_line(t.detail) }
+    (fault, verdict)
+}
+
+pub fn changed_fault() -> Fault {
+    fault(.Changed, "The file on the server has changed", "What you have belongs to an older version. Start over to get the new one.")
+}
+
+priv fn judge_kind(kind: TroubleKind) -> (Fault, Verdict) {
+    match kind {
+        .Address => (fault(.Link, "This address cannot be used", "It has to start with http:// or https:// and name a server. Check the link."), .Final)
+        .Name => (fault(.Network, "The server was not found", "Check your connection to the internet, and the spelling of the address."), .Again { wait: 0 })
+        .Refused => (fault(.Network, "The server does not accept connections", "It may be down for a while. BloodLust tries again."), .Again { wait: 0 })
+        .Cut => (fault(.Network, "The connection was cut", "BloodLust goes on from where it was."), .Again { wait: 0 })
+        .Silence => (fault(.Network, "The server has stopped answering", "BloodLust goes on from where it was. You can set how long it waits under Network."), .Again { wait: 0 })
+        .Certificate => (fault(.Trust, "The server cannot prove who it is", "Its certificate is not trusted, or has expired. Someone may be listening. If you trust it anyway, there is a switch in Settings under Network."), .Final)
+        .NoTrust => (fault(.Trust, "This system has no list of trusted certificates", "Install the package ca-certificates, then try again."), .Final)
+        .Proxy => (fault(.Network, "The proxy did not let us through", "Check the address and the login of the proxy in Settings under Network."), .Again { wait: 0 })
+        .Redirect => (fault(.Link, "The link leads in circles", "The server keeps redirecting, or to a place that is not safe for your login. Try copying the link again."), .Final)
+        .Large => (fault(.Unsupported, "The answer is too large", "The server sent something unexpected."), .Final)
+        .DiskFull => (fault(.Disk, "The disk is full", "Make room, or choose another folder, then go on."), .Final)
+        .Denied => (fault(.Disk, "The folder cannot be written to", "Check your permissions there, or choose another folder, then go on."), .Final)
+        .Disk => (fault(.Disk, "The disk reported an error", "Check that the disk is still connected and the folder is there, then go on."), .Final)
+        .Unable => (fault(.Unsupported, "This system cannot do that", "Nothing was changed."), .Final)
+        // They have an answer with them, which says more.
+        .Status | .Changed => (fault(.Network, "The server gave an unexpected answer", "Try again later."), .Again { wait: 0 })
+    }
+}
+
+priv fn judge_status(answer: Option<Answer>, there: bool) -> (Fault, Verdict) {
+    let .Some(a) = answer else { return judge_kind(.Status) }
+    let wait = std.num.min(a.retry_after, LONGEST_WAIT)
+    let old_link = fault(.Link, "The link no longer works", "Many links only last a few hours. Copy a fresh one from its page, choose Edit and paste it under Link. What you have is kept.")
+    let (words, verdict): (Fault, Verdict) = match a.status {
+        401 => (fault(.Login, "The server wants a login", "Enter your user name and password for this server."), .Final)
+        407 => judge_kind(.Proxy)
+        403 => if there { (old_link, .Final) } else {
+            (fault(.Link, "The server refuses to send it", "It may want a login, or a visit to its page first. Open the link in your browser, and send it from there."), .Final)
+        }
+        404 | 410 => if there { (old_link, .Final) } else {
+            (fault(.Link, "There is no such file", "The server does not have it, or no longer does. Check the link."), .Final)
+        }
+        416 => (changed_fault(), .Final)
+        429 | 503 => (fault(.Network, "The server is busy", "It asked us to come back later. BloodLust does, with fewer connections."), .Slower { wait })
+        408 | 425 | 500 | 502 | 504 => (fault(.Network, "The server has a problem", "It usually passes. BloodLust tries again."), .Again { wait })
+        s => if s >= 500 {
+            (fault(.Network, "The server has a problem", "It usually passes. BloodLust tries again."), .Again { wait })
+        } else {
+            (fault(.Link, "The server refused", "Check the link, or open it in your browser and send it from there."), .Final)
+        }
+    }
+    words.detail = "HTTP ${a.status}"
+    (words, verdict)
+}
+
+/// A part of a stream is at `host`, which does not hear what was given for `home`.
+pub fn far_login_fault(host: str, home: str) -> Fault {
+    fault(.Login, "$host wants a login", "A part of this stream is there, and the login and the cookies for $home are not sent to it. Give $host a login of its own in Settings under Sites.")
+}
+
+/// It hears the login of its own rule, and wants another one.
+pub fn wrong_login_fault(host: str) -> Fault {
+    fault(.Login, "$host does not take the login", "Check the user name and the password for it in Settings under Sites.")
+}
+
+/// The file could not be made, before a byte of it was asked for.
+pub fn place_fault(t: Trouble) -> Fault {
+    let (fault, _) = judge(t, false)
+    if t.kind is .Disk {
+        fault.title = "The file cannot be made there"
+        fault.hint = "Check whether the disk is connected and the folder can be there, or choose another folder, then go on."
+    }
+    fault
+}
+
+pub fn page_fault() -> Fault {
+    fault(.Link, "This is a web page, not a file", "The link leads to a page. Open it in your browser and copy the link of the file itself, or keep the page if that is what you want.")
+}
+
+pub fn sum_fault(expected: str, found: str) -> Fault {
+    let f = fault(.Checksum, "The file is not what it should be", "Its checksum is different. It was damaged on the way, or someone changed it. Start over, and do not open it.")
+    f.detail = "$found instead of $expected"
+    f
+}
+
+pub fn space_fault(needed: str, free: str) -> Fault {
+    let f = fault(.Disk, "There is not enough room", "Make room, or choose another folder, then go on.")
+    f.detail = "$needed needed, $free free"
+    f
+}
+
+/// 1 234 567 890 bytes as "1.23 GB".
+pub fn size_words(bytes: u64) -> str {
+    let units: [str; 5] = ["B", "KB", "MB", "GB", "TB"]
+    let value = bytes.to_f64()
+    let i: u64 = 0
+    while value >= 1000.0 && i < 4 {
+        value /= 1000.0
+        i += 1
+    }
+    if i == 0 { "$bytes B" } else { "${std.text.fmt_f64_fixed(value, if value < 10.0 { 2 } else { 1 })} ${units[i]}" }
+}

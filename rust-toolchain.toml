@@ -1,0 +1,5 @@
+[toolchain]
+# Raise on purpose, in its own change, together with any new lint fixes.
+channel = "1.100.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

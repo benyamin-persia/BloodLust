@@ -1,0 +1,114 @@
+namespace bloodlust_core
+
+priv fn list_of(ids: Vec<u64>) -> List {
+    let l = List {}
+    for id in ids { l.add(test_item(id)) }
+    l
+}
+
+/// Says the same as the list, by looking at everything.
+priv fn check_list(l: List) {
+    let order = l.order()
+    assert order.len() == l.len()
+    let back: Vec<u64> = []
+    let at = l.last
+    while l.at(at) is .Some(i) {
+        back.push(at)
+        at = l.seats[i].prev
+    }
+    back.reverse()
+    assert back == order
+    let rank: u64 = 0
+    let tally = Tally {}
+    let firsts: Map<u64, u64> = Map.new()
+    for id in order {
+        let i = l.at(id) ?? 0
+        let item: view Item = l.items[i]
+        assert item.view.id == id && l.seats[i].rank > rank
+        rank = l.seats[i].rank
+        assert l.with_link(item.view.url) is .Some(twin) && (l.view(twin) is .Some(t) && t.view.url == item.view.url && twin <= id)
+        assert l.with_path(item.view.folder, item.view.name, 0) is .Some(_)
+        if item.view.status != .Waiting || item.held { continue }
+        tally = Tally {
+            count: tally.count + 1, size: tally.size + (item.view.size ?? 0),
+            done: tally.done + (if item.view.size is .Some(_) { item.view.done } else { 0 }),
+        }
+        let queue = item.view.queue ?? 0
+        if !firsts.contains(queue) { firsts.insert(queue, id) }
+    }
+    assert l.tally == tally
+    for q in 0..4u64 { assert l.next_waiting(q) == firsts.get_cloned(q) }
+    // Nothing of those that are gone is left behind.
+    assert l.links.len() == l.len()
+}
+
+test "the list keeps its order and its files right through every change" {
+    let (long, waits) = (0u64, 0u64)
+    for seed in 0..300u64 {
+        let t = std.tape.fresh(seed)
+        let l = List { one_case: t.bool() }
+        let order: Vec<u64> = []
+        let last: u64 = 0
+        for _ in 0..t.pick(60) {
+            let some = [id for id in order if t.pick(4) == 0]
+            match t.pick(6) {
+                0 | 1 => {
+                    last += 1
+                    let item = test_item(last)
+                    item.view.url = "https://example.org/${t.pick(5)}"
+                    item.view.name = "a${t.pick(5)}"
+                    item.view.size = .Some(t.pick(50))
+                    l.add(move item)
+                    order.push(last)
+                }
+                2 => {
+                    for id in some { assert l.take(id) is .Some(item) && item.view.id == id }
+                    order.retain { id => !some.contains(id) }
+                }
+                3 => {
+                    let before: Option<u64> = if t.bool() { .Some(t.pick(last + 2)) } else { .None }
+                    some.reverse()
+                    order = moved_order(order, some, before)
+                    l.shift(some, before)
+                }
+                _ => for id in some {
+                    let status: Status = [Status.Waiting, .Running, .Finished][t.pick(3)]
+                    let (queue, held) = (t.pick(4), t.bool())
+                    l.change(id) { mut item =>
+                        item.view.status = status
+                        item.view.queue = if queue == 0 { .None } else { .Some(queue) }
+                        item.view.done = item.view.size ?? 7
+                        item.held = held
+                    }
+                }
+            }
+            if order.len() > 10 { long += 1 }
+            if l.next_waiting(2) is .Some(_) { waits += 1 }
+            assert l.order() == order
+            check_list(l)
+        }
+    }
+    // The cases reach what they are for.
+    assert long > 200 && waits > 200
+}
+
+test "many moves to one place make room for more" {
+    let l = list_of([1, 2, 3, 4])
+    for i in 0..100u64 { l.shift([1 + i % 3], .Some(4)) }
+    assert l.order() == [2, 3, 1, 4]
+    check_list(l)
+}
+
+test "a file and an unfinished part are never taken twice" {
+    let l = list_of([1, 2])
+    l.change(1) { mut item =>
+        item.view.name = "b.zip"
+        item.part = path_in("/in", "a.zip.part")
+    }
+    assert l.with_path("/in", "a.zip.part", 0) == .Some(1) && l.with_path("/in", "a.zip.part", 1) is .None
+    assert l.with_path("/in", "b.zip", 0) == .Some(1) && l.with_path("/in", "B.zip", 0) is .None
+    assert l.with_path("/out", "b.zip", 0) is .None
+    l.one_case = true
+    l.change(1) { mut item => item.view.name = "É.zip" }
+    assert l.with_path("/IN", "é.ZIP", 0) == .Some(1)
+}

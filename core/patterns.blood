@@ -1,0 +1,164 @@
+/// Patterns that a person writes: which hosts and addresses are meant, and links that count.
+namespace bloodlust_core
+
+/// The most links that one line may spell out.
+pub const MOST_LINKS: u64 = 2_000
+/// What a pattern spells out has to fit into memory, so in a text longer than this there is none.
+priv const LONGEST_PATTERN: u64 = 2_048
+
+/// `*` stands for anything, also for nothing. Capitals make no difference.
+pub fn matches_glob(pattern: str, text: str) -> bool {
+    let p = std.text.ascii_lower_str(pattern)
+    let t = std.text.ascii_lower_str(text)
+    let i: u64 = 0
+    let j: u64 = 0
+    // Where to go on when what follows the last star does not fit: one byte further.
+    let star = std.u64.MAX
+    let from: u64 = 0
+    while j < t.len() {
+        if i < p.len() && p.byte(i) == '*' {
+            star = i
+            from = j
+            i += 1
+        } else if i < p.len() && p.byte(i) == t.byte(j) {
+            i += 1
+            j += 1
+        } else if star != std.u64.MAX {
+            from += 1
+            i = star + 1
+            j = from
+        } else {
+            return false
+        }
+    }
+    while i < p.len() && p.byte(i) == '*' { i += 1 }
+    i == p.len()
+}
+
+/// Whether `pattern` means this address. `example.org` means everything below it too, and one with a
+/// slash is about the whole address without its scheme. With a port it means only that one.
+pub fn is_meant(pattern: str, host: str, url: str) -> bool {
+    let p = pattern.trim()
+    if p.is_empty() { return false }
+    if p.contains("/") {
+        let bare = after_scheme(p)
+        return matches_glob(bare, after_scheme(url)) || matches_glob("$bare*", after_scheme(url))
+    }
+    let (name, port) = split_port(p)
+    if !port.is_empty() && port != port_of(url) { return false }
+    if name.contains("*") { return matches_glob(name, host) }
+    let low = std.text.ascii_lower_str(name)
+    let h = std.text.ascii_lower_str(host)
+    h == low || h.ends_with(".$low")
+}
+
+/// "a.org" and "8080" of "a.org:8080". The colons of an address like "::1" are no port.
+priv fn split_port(text: str) -> (str, str) {
+    let colon = text.rfind(":") catch { NotFound => return (text.clone(), "") }
+    let (name, port) = (text[0..colon].clone(), text[colon + 1..].clone())
+    if port.is_empty() || !is_made_of(port, { c => std.text.is_ascii_digit(c) }) || (name.contains(":") && !name.ends_with("]")) { return (text.clone(), "") }
+    (name, port)
+}
+
+priv fn port_of(url: str) -> str {
+    let port = split_port(after_scheme(url).split("/")[0]).1
+    if !port.is_empty() { port } else if url.starts_with("https:") { "443" } else { "80" }
+}
+
+priv fn after_scheme(url: str) -> str {
+    let at = url.find("://") catch { NotFound => return url.clone() }
+    url[at + 3..].clone()
+}
+
+/// One part of a pattern that stands for several texts.
+priv enum Slot {
+    Text(str)
+    Choices(Vec<str>)
+}
+
+/// Spells out `[01-20]`, `[a-f]` and `{one,two}`, the last of them counting fastest. A text without
+/// them, or with more than `MOST_LINKS` results, is answered as it is.
+pub fn spell_out(text: str) -> Vec<str> {
+    if text.len() > LONGEST_PATTERN { return [text.clone()] }
+    let slots: Vec<Slot> = []
+    let plain = ""
+    let count: u64 = 1
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '[' || c == '{' {
+            let close = std.text.find_from(text, if c == '[' { "]" } else { "}" }, at) ?? text.len()
+            if close < text.len() {
+                let inner = text[at + 1..close].clone()
+                let choices = if c == '[' { read_range(inner) } else { read_choices(inner) }
+                if choices.len() > 0 {
+                    count = count * choices.len()
+                    if count > MOST_LINKS { return [text.clone()] }
+                    slots.push(.Text(std.mem.take(mut plain)))
+                    slots.push(.Choices(move choices))
+                    at = close + 1
+                    continue
+                }
+            }
+        }
+        let next = std.text.next_grapheme(text, at)
+        plain.push(text[at..next])
+        at = next
+    }
+    slots.push(.Text(move plain))
+    let out: Vec<str> = [""]
+    for s in slots {
+        match s {
+            .Text(more) => for o in mut out { o.push(more) }
+            .Choices(all) => {
+                let next: Vec<str> = Vec.with_capacity(out.len() * all.len())
+                for o in out { for choice in all { next.push("$o$choice") } }
+                out = move next
+            }
+        }
+    }
+    out
+}
+
+/// "01-20" or "a-f", also counting down. Nothing for anything else, such as the address "::1".
+priv fn read_range(inner: str) -> Vec<str> {
+    let ends = std.text.split_once(inner, "-") catch { NotFound => return [] }
+    let (a, b) = (ends.before, ends.after)
+    if a.len() == 1 && b.len() == 1 && std.text.is_ascii_alpha(a.byte(0)) && std.text.is_ascii_alpha(b.byte(0)) {
+        let (from, to) = (a.byte(0), b.byte(0))
+        if std.text.is_ascii_lower(from) != std.text.is_ascii_lower(to) { return [] }
+        return [std.text.from_scalar(c.to_u32()) for c in counting(from.to_u64(), to.to_u64())]
+    }
+    if a.is_empty() || b.is_empty() || a.len() > 12 || b.len() > 12 { return [] }
+    if !is_made_of(a, { c => std.text.is_ascii_digit(c) }) || !is_made_of(b, { c => std.text.is_ascii_digit(c) }) { return [] }
+    let from = std.num.parse_u64(a) ?? 0
+    let to = std.num.parse_u64(b) ?? 0
+    // Zeros in front mean that all of them are as wide.
+    let width = if a.byte(0) == '0' || b.byte(0) == '0' { std.num.max(a.len(), b.len()) } else { 1 }
+    [padded(n, width) for n in counting(from, to)]
+}
+
+/// The numbers from one to the other, or nothing when they are too many.
+priv fn counting(from: u64, to: u64) -> Vec<u64> {
+    let steps = std.num.max(from, to) - std.num.min(from, to)
+    if steps >= MOST_LINKS { return [] }
+    [if to >= from { from + i } else { from - i } for i in 0..steps + 1]
+}
+
+priv fn read_choices(inner: str) -> Vec<str> { if inner.contains(",") { inner.split(",") } else { [] } }
+
+/// Whether each byte of `text` is one that `good` takes.
+pub fn is_made_of(text: str, good: u8 -> bool from { good }) -> bool {
+    for i in 0..text.len() { if !good(text.byte(i)) { return false } }
+    true
+}
+
+/// `n` with zeros in front up to `width` digits.
+pub fn padded(n: u64, width: u64) -> str {
+    let out = ""
+    std.text.push_u64_pad_start(mut out, n, width, std.text.Char('0'))
+    out
+}
+
+/// Where `what` is in `text`, from `from` on.
+pub fn find_text(text: str, what: str, from: u64) -> Option<u64> { (try std.text.find_from(text, what, from)).ok() }

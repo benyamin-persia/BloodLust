@@ -1,0 +1,32 @@
+/// How fast something is: an average in which a byte counts half as much after three seconds.
+namespace bloodlust_core
+
+priv const HALF_LIFE: f64 = 3_000_000_000.0
+/// Reports that come closer together than this are counted as one.
+priv const STEP: u64 = 20_000_000
+
+@derive(Copy)
+pub struct Speed {
+    rate: f64 = 0.0
+    /// How much of the average is real. It starts from nothing, and would be too low otherwise.
+    weight: f64 = 0.0
+    bytes: u64 = 0
+    since: u64
+}
+
+pub fn Speed.at(now: u64) -> Speed { Speed { since: now } }
+
+pub fn Speed.add(mut s: Speed, bytes: u64) { s.bytes += bytes }
+
+/// Bytes a second, now.
+pub fn Speed.read(mut s: Speed, now: u64) -> f64 {
+    let passed = now.saturating_sub(s.since)
+    if passed >= STEP {
+        let old = std.f64.exp2(-(passed.to_f64() / HALF_LIFE))
+        s.rate = s.rate * old + s.bytes.to_f64() * 1_000_000_000.0 / passed.to_f64() * (1.0 - old)
+        s.weight = s.weight * old + (1.0 - old)
+        s.bytes = 0
+        s.since = now
+    }
+    if s.weight > 0.0 { s.rate / s.weight } else { 0.0 }
+}

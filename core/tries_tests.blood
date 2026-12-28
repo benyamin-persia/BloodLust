@@ -1,0 +1,158 @@
+/// What goes wrong with a server or a disk, and what a person sees of it.
+namespace bloodlust_core
+
+priv fn with_tries(move served: Served, tries: u32) -> World {
+    let w = World.with(2, move served)
+    let s = w.window.settings[0].clone()
+    s.downloads.retries = tries
+    w.send(.SetSettings { value: s })
+    w
+}
+
+test "a server that says when to come back is not asked before" {
+    let w = with_tries(Served { size: 900_000, refuses: 429, retry_after: 90 }, 5)
+    w.send(.Offer { value: one_link(X) })
+    w.until("another try") { w => w.shown(1).status is .Retrying }
+    let from = w.now.ms
+    let d = w.shown(1)
+    assert d.retry_at - from > 88_000 && d.retry_at - from <= 90_000 && d.fault is .Some(f) && f.title == "The server is busy"
+    let _ = w.web.modify(X) { mut s => s.refuses = 0 }
+    w.until("it is asked again") { w => w.shown(1).status is .Preparing }
+    assert w.now.ms >= d.retry_at
+    w.rest()
+    assert w.shown(1).status is .Finished && w.shown(1).fault is .None && w.shown(1).retry_at == 0 && w.wrong == ""
+}
+
+test "it tries as often as the settings say, with longer and longer pauses, and then it has failed" {
+    let w = with_tries(Served { size: 900_000, refuses: 503 }, 4)
+    w.send(.Offer { value: one_link(X) })
+    let pauses: Vec<i64> = []
+    let waited = false
+    while w.step() {
+        let d = w.shown(1)
+        if d.status is .Retrying && !waited { pauses.push(d.retry_at - w.now.ms) }
+        waited = d.status is .Retrying
+    }
+    // 1, 2 and 4 seconds, a fifth more or less.
+    assert pauses.len() == 3
+    for (i, least) in [(0u64, 700i64), (1, 1_500), (2, 3_100)] { assert pauses[i] >= least && pauses[i] <= least * 3 / 2 + 200 }
+    assert w.shown(1).status is .Failed && w.shown(1).fault is .Some(f) && f.kind is .Network && w.window.omens.any({ o => o is .Failed { .. } })
+    // A person may start it all the same, and then all tries count anew.
+    let _ = w.web.modify(X) { mut s => s.refuses = 0 }
+    w.send(.Resume { ids: [1] })
+    w.rest()
+    assert w.shown(1).status is .Finished && w.wrong == ""
+}
+
+test "without room it fails before a byte is written, and goes on when there is some" {
+    let w = with_tries(Served { size: 900_000 }, 4)
+    w.free = 800_000
+    w.send(.Offer { value: one_link(X) })
+    w.rest()
+    assert w.shown(1).status is .Failed && w.shown(1).fault is .Some(f) && f.kind is .Disk && f.detail == "900.0 KB needed, 800.0 KB free"
+    assert w.shown(1).done == 0 && (w.length_at("/dl/x.bin.part") ?? 0) == 0
+    w.free = 100_000_000
+    w.send(.Resume { ids: [1] })
+    w.end_well()
+    assert w.wrong == ""
+}
+
+test "a file with another checksum than it should have does not get its name" {
+    let good = "d41d8cd98f00b204e9800998ecf8427e"
+    let w = with_tries(Served { size: 900_000 }, 4)
+    w.send(.Offer { value: Offer { start: .Later, ..one_link(X) } })
+    w.send(.EditDownload { id: 1, change: .Checksum(good.clone()) })
+    w.send(.Resume { ids: [1] })
+    w.rest()
+    assert w.shown(1).status is .Failed && w.shown(1).fault is .Some(f) && f.kind is .Checksum && f.detail == "0 instead of $good"
+    assert w.length_at("/dl/x.bin") is .None
+    // The server has the right one now.
+    w.sums.insert(w.path("/dl/x.bin.part"), good.clone())
+    w.send(.Restart { ids: [1] })
+    w.rest()
+    assert w.shown(1).status is .Finished && w.shown(1).checksum is .Some(sum) && sum.found == good && w.wrong == ""
+}
+
+test "from a server without parts a pause costs what was there, and a person can see that before" {
+    for seed in 0..20u64 {
+        let w = World.with(seed, Served { size: 900_000, ranges: false })
+        w.gulp = 50_000
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(1, 300_000)
+        assert w.shown(1).resumable == .Some(false)
+        w.send(.Pause { ids: [1] })
+        w.rest()
+        assert w.shown(1).status is .Paused
+        w.end_well()
+        assert w.wrong == ""
+    }
+}
+
+/// Sends it, and answers whether the window heard that this is not a checksum.
+priv fn World.refuses_sum(mut w: World, move msg: Msg) -> bool {
+    let before = w.window.notices.len()
+    w.send(move msg)
+    w.rest()
+    w.window.notices[before..].any({ n => n.message == "This is not a checksum." })
+}
+
+test "what is no checksum is refused aloud, and the one before it stays" {
+    let good = "d41d8cd98f00b204e9800998ecf8427e"
+    let w = World.with(1, Served { size: 900_000 })
+    w.send(.Offer { value: Offer { quiet: false, ..one_link(X) } })
+    w.rest()
+    assert !w.refuses_sum(.EditDraft(.Checksum(" MD5: $good")))
+    assert w.refuses_sum(.EditDraft(.Checksum("abc")))
+    assert w.window.draft is .Some(d) && d.checksum is .Some(sum) && sum.expected == good
+    assert !w.refuses_sum(.EditDraft(.Checksum(" ")))
+    assert w.window.draft is .Some(d) && d.checksum is .None
+    assert !w.refuses_sum(.EditDraft(.Checksum(good.clone())))
+    w.send(.AcceptDraft { start: .Later })
+    assert w.refuses_sum(.EditDownload { id: 1, change: .Checksum("abc") })
+    assert w.shown(1).checksum is .Some(sum) && sum.expected == good
+    w.sums.insert(w.path("/dl/x.bin.part"), good.clone())
+    w.send(.Resume { ids: [1] })
+    w.rest()
+    assert w.shown(1).status is .Finished
+    assert w.refuses_sum(.Verify { id: 1, algorithm: .Md5, expected: "abc" })
+    assert w.shown(1).checksum is .Some(sum) && sum.expected == good && sum.found == good
+    assert !w.refuses_sum(.EditDownload { id: 1, change: .Checksum(" ") })
+    assert w.shown(1).checksum is .None
+    w.end_well()
+    assert w.wrong == ""
+}
+
+test "the dialog says what the servers say, and adds what was chosen" {
+    let w = World.with(2, Served { size: 900_000 })
+    w.web.insert("https://a.org/none.bin", Served { size: 1, refuses: 404 })
+    w.web.insert("https://a.org/other.bin", Served { size: 5, disposition: "attachment; filename=\"Real name.bin\"" })
+    w.send(.Offer { value: Offer { quiet: false, ..one_link("$X https://a.org/none.bin\nhttps://a.org/other.bin") } })
+    w.rest()
+    assert w.window.draft is .Some(_)
+    let .Some(d) = w.window.draft.clone() else { return }
+    assert [i.name.clone() for i in d.items] == ["x.bin", "none.bin", "Real name.bin"] && !(d.items.any { i => i.looking })
+    assert d.items[0].size == .Some(900_000) && d.items[0].fault is .None && d.items[1].fault is .Some(f) && f.title == "There is no such file"
+    // One that nobody can get is not chosen any more.
+    assert [i.chosen for i in d.items] == [true, false, true]
+    w.send(.EditDraft(.Name { key: d.items[0].key, name: "Mine/../x.bin" }))
+    w.send(.AcceptDraft { start: .Later })
+    w.rest()
+    assert w.window.draft is .None && w.window.order == [1, 2] && w.shown(1).status is .Resting && w.shown(2).name == "Real name.bin"
+    assert !w.shown(1).name.contains("/") && w.shown(1).name.ends_with("x.bin")
+    w.end_well()
+    assert w.wrong == ""
+}
+
+test "a server that allows one connection only gives the whole file, and is not asked for more again and again" {
+    for seed in 0..40u64 {
+        let w = World.with(seed, Served { size: 40_000_000, at_once: 1 })
+        w.gulp = 400_000
+        w.send(.Offer { value: one_link(X) })
+        w.until("it is refused") { w => w.knocks > 0 }
+        // Those that are on their way at once may all be refused, and then no more.
+        let most = w.window.settings[0].downloads.connections.to_u64()
+        w.rest()
+        assert w.shown(1).status is .Finished && w.length_at("/dl/x.bin") == .Some(40_000_000) && w.wrong == ""
+        assert most > 2 && w.knocks < most
+    }
+}

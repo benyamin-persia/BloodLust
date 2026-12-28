@@ -1,0 +1,99 @@
+namespace bloodlust_core
+
+priv const BASE: str = "https://example.org/v/list.m3u8?t=1"
+
+test "the qualities of a stream, best first" {
+    let text = "#EXTM3U\r\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a,b\",NAME=\"x\",URI=\"a.m3u8\"\r\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"in\",NAME=\"x\"\r\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360\r\nlow.m3u8\r\n#EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=3840x2160,AUDIO=\"a,b\"\r\nhuge.m3u8\r\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,AVERAGE-BANDWIDTH=5200000,CODECS=\"avc1.64,mp4a.40\",RESOLUTION=1920x1080,AUDIO=\"in\"\n\n# a comment\n/high.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"mp4a.40.2\"\nhttps://other.net/sound.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n"
+    let read = read_playlist(text, BASE)?
+    let .Variants(all) = read else { return std.test.fail_msg("not the qualities") }
+    assert [v.url.clone() for v in all] == ["https://example.org/high.m3u8", "https://example.org/v/low.m3u8", "https://other.net/sound.m3u8", "https://example.org/v/huge.m3u8"]
+    assert [v.label.clone() for v in all] == ["1080p · 5.2 Mbit/s", "360p · 900 kbit/s", "Sound only · 128 kbit/s", "2160p · 9.0 Mbit/s · without sound"]
+}
+
+test "no two qualities have the same name" {
+    let one = "#EXT-X-STREAM-INF:RESOLUTION=1920x1080,BANDWIDTH="
+    let rows: Vec<(Vec<str>, Vec<str>)> = [
+        (["5200000,CODECS=\"avc1.1\"", "5210000,CODECS=\"hvc1.1\""], ["1080p · 5.2 Mbit/s · HEVC", "1080p · 5.2 Mbit/s · H.264"]),
+        (["5200000,CODECS=\"avc1.1\"", "5210000,CODECS=\"avc1.2\""], ["1080p · 5.2 Mbit/s · H.264 · 5210000 bit/s", "1080p · 5.2 Mbit/s · H.264 · 5200000 bit/s"]),
+        (["5200000", "5200000", "900000"], ["1080p · 5.2 Mbit/s · 5200000 bit/s · 1", "1080p · 5.2 Mbit/s · 5200000 bit/s · 2", "1080p · 900 kbit/s"]),
+    ]
+    for (given, labels) in rows {
+        let text = "#EXTM3U\n"
+        for i in 0..given.len() { text.push("$one${given[i]}\n$i.m3u8\n") }
+        let read = read_playlist(text, BASE)?
+        let .Variants(all) = read else { return std.test.fail_msg("not the qualities") }
+        assert [v.label.clone() for v in all] == labels
+    }
+}
+
+test "the pieces of a stream" {
+    let text = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXTINF:9.5,title, with a comma\na.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"k?a=1,2\"\n#EXTINF:4,\nb.ts\n#EXT-X-DISCONTINUITY\n#EXT-X-KEY:METHOD=AES-128,URI=\"k?a=1,2\",IV=0xAB\n#EXTINF:4,\nc.ts\n#EXT-X-KEY:METHOD=NONE\n#EXT-X-BYTERANGE:100@50\nd.ts\n#EXT-X-BYTERANGE:30\nd.ts\n#EXT-X-ENDLIST"
+    let read = read_playlist(text, BASE)?
+    let .Pieces(p) = read else { return std.test.fail_msg("not the pieces") }
+    assert p.ending == "ts" && p.keys == ["https://example.org/v/k?a=1,2"]
+    let plain = Piece { url: "https://example.org/v/a.ts", from: 0, until: .None, key: .None, iv: "", seconds: 9.5 }
+    assert p.all == [
+        plain.clone(),
+        Piece { url: "https://example.org/v/b.ts", key: .Some(0), iv: "00000000000000000000000000000008", seconds: 4.0, ..plain.clone() },
+        Piece { url: "https://example.org/v/c.ts", key: .Some(0), iv: "000000000000000000000000000000ab", seconds: 4.0, ..plain.clone() },
+        Piece { url: "https://example.org/v/d.ts", from: 50, until: .Some(150), seconds: 0.0, ..plain.clone() },
+        Piece { url: "https://example.org/v/d.ts", from: 150, until: .Some(180), seconds: 0.0, ..plain.clone() },
+    ]
+}
+
+test "a stream of MP4 starts with its map" {
+    let text = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"10@0\"\n#EXTINF:1,\na.m4s\n#EXT-X-MAP:URI=\"j.mp4\"\n#EXTINF:1,\nb.m4s\n"
+    let read = read_playlist(text, BASE)?
+    let .Pieces(p) = read else { return std.test.fail_msg("not the pieces") }
+    assert p.ending == "mp4" && [ending_of(x.url) for x in p.all] == ["mp4", "m4s", "mp4", "m4s"]
+    assert p.all[0].until == .Some(10) && p.all[1].until is .None
+}
+
+test "what cannot be downloaded is said" {
+    let piece = "#EXTINF:1,\na.ts\n"
+    let rows: [(str, NoPlaylist); 11] = [
+        ("", .Odd), ("<html>", .Odd), ("#EXTM3U\n#EXT-X-ENDLIST", .Odd), ("#EXTM3U\n$piece", .Live),
+        ("#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"a\"\n$piece#EXT-X-ENDLIST", .Protected),
+        ("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"a\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n$piece#EXT-X-ENDLIST", .Protected),
+        ("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"a\",IV=0xZZ\n$piece#EXT-X-ENDLIST", .Odd),
+        ("#EXTM3U\n#EXT-X-BYTERANGE:18446744073709551615@5\na.ts\n#EXT-X-ENDLIST", .Odd),
+        ("#EXTM3U\nfile:///etc/passwd\n#EXT-X-ENDLIST", .Odd), ("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n", .Odd),
+        ("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:x\n$piece#EXT-X-ENDLIST", .Odd),
+    ]
+    for (text, why) in rows {
+        let read = try read_playlist(text, BASE)
+        assert read == .Err(why)
+    }
+}
+
+test "no text brings the reader down" {
+    // Whole lines, so that some lists are good, and shreds, so that most are not.
+    let bits: [str; 28] = ["#EXTINF:4,\na.ts\n", "#EXTINF:4,\nb.ts\n", "#EXT-X-KEY:METHOD=AES-128,URI=\"a\"\n", "#EXT-X-KEY:METHOD=NONE\n", "#EXT-X-BYTERANGE:9@9\n", "#EXT-X-MAP:URI=\"i\"\n",
+        "#EXTM3U\n", "#EXTINF:", "#EXT-X-KEY:", "METHOD=AES-128", "METHOD=NONE", ",", "\"", "URI=\"a\"", "=", "\n", "a.ts\n", "#EXT-X-MAP:",
+        "#EXT-X-BYTERANGE:", "9@", "99999999999999999999", "#EXT-X-ENDLIST\n", "#EXT-X-STREAM-INF:", "IV=0x1", "é", "http://", ":", "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="]
+    let (lists, odd) = (0u64, 0u64)
+    for seed in 0..2_000u64 {
+        let t = std.tape.fresh(seed)
+        let text = "#EXTM3U\n"
+        for _ in 0..t.pick(24) { text.push(bits[t.pick(if seed % 2 == 0 { 6 } else { 28 })]) }
+        if seed % 4 < 2 { text.push("#EXT-X-ENDLIST\n") }
+        match try read_playlist(text, BASE) {
+            .Ok(.Pieces(p)) => {
+                lists += 1
+                for x in p.all {
+                    assert x.url.starts_with("http") && (x.key is .None) == x.iv.is_empty() && (x.iv.is_empty() || x.iv.len() == 32)
+                    if x.key is .Some(k) { assert k < p.keys.len() }
+                    if x.until is .Some(until) { assert until > x.from }
+                }
+            }
+            .Ok(.Variants(all)) => assert all.len() > 0
+            .Err(_) => odd += 1
+        }
+    }
+    assert lists > 200 && odd > 200
+}
+
+test "the file of a stream" {
+    for (from, to) in [("list.m3u8", "list.ts"), ("a", "a.ts"), ("a.mp4", "a.mp4"), ("My talk.v2", "My talk.v2.ts")] { assert stream_name(from) == to }
+    assert is_playlist("Application/X-mpegURL; charset=utf-8", "https://a.org/x") && is_playlist("", BASE) && !is_playlist("video/mp4", "https://a.org/m3u8")
+}

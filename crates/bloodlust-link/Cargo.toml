@@ -1,0 +1,22 @@
+[package]
+name = "bloodlust-link"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Plays the core in `tests/process.rs`. No other package builds it.
+[[bin]]
+name = "actor"
+path = "tests/actor/core.rs"
+test = false
+doc = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

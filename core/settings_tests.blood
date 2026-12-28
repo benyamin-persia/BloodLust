@@ -1,0 +1,41 @@
+namespace bloodlust_core
+
+test "a file that says nothing, or nonsense, gives the usual settings" {
+    let usual = default_settings("/home/ana/Downloads")
+    assert usual.look.own_pointer && usual.downloads.at_once == 3 && usual.downloads.connections == 8 && usual.downloads.folder == "/home/ana/Downloads"
+    for text in ["{}", "{\"look\":[],\"downloads\":7,\"network\":null}", "{\"look\":{\"theme\":5,\"scale\":\"big\"},\"downloads\":{\"atOnce\":-1,\"folder\":[1]}}", "{\"later\":{\"new\":1}}"] {
+        assert read_settings(text, "/home/ana/Downloads")? == usual
+    }
+    // What is no object at all is a damaged file.
+    for text in ["", "[]", "{\"look\":", "null"] { assert (try read_settings(text, "/dl")) is .Err(_) }
+}
+
+test "numbers are brought into what works" {
+    let low = read_settings("{\"look\":{\"scale\":1},\"downloads\":{\"atOnce\":0,\"connections\":0,\"smallestPart\":1,\"retries\":0}}", "/dl")?
+    assert low.look.scale == 75 && low.downloads.at_once == 1 && low.downloads.connections == 1 && low.downloads.smallest_part == SMALLEST_SPLIT && low.downloads.retries == 1
+    let high = read_settings("{\"look\":{\"scale\":4000000000},\"downloads\":{\"atOnce\":999,\"connections\":999,\"smallestPart\":18446744073709551615,\"retries\":999}}", "/dl")?
+    assert high.look.scale == 200 && high.downloads.at_once == 50 && high.downloads.connections == 32 && high.downloads.smallest_part == 1_073_741_824 && high.downloads.retries == 100
+}
+
+test "a password that somebody writes into the file is not taken" {
+    let s = read_settings("{\"network\":{\"proxy\":{\"mode\":\"manual\",\"user\":\"me\",\"password\":\"p\"}}}", "/in")?
+    assert s.network.proxy.user == "me" && s.network.proxy.password == ""
+}
+
+test "what was written is read as it was" {
+    let s = default_settings("/dl")
+    s.look.own_pointer = false
+    s.look.columns = ["name", "a \"new\" one"]
+    s.downloads.folder = "/dl/é"
+    s.network.proxy.address = "proxy.example.org"
+    s.browser.key = "0123"
+    s.system.tray = !s.system.tray
+    assert read_settings(std.json.encode(s), "/other")? == s
+}
+
+test "a pointer that nobody speaks of is ours" {
+    let line = "{\"setSettings\":{\"look\":{\"theme\":\"sanguine\"},\"downloads\":{},\"network\":{},\"browser\":{},\"system\":{}}}"
+    assert read_msg(line) is .Some(.SetSettings { value }) && value.look.own_pointer
+    let no = std.text.replace(line, "\"sanguine\"", "\"sanguine\",\"ownPointer\":false")
+    assert read_msg(no) is .Some(.SetSettings { value }) && !value.look.own_pointer
+}

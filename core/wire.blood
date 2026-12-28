@@ -1,0 +1,279 @@
+/// Reads what the window sends. The types and the names in the lines are those of `protocol.blood`.
+namespace bloodlust_core
+
+/// A line that is not in the protocol is nothing, and never another message.
+pub fn read_msg(line: str) -> Option<Msg> {
+    let doc = std.json.Doc.parse(line) catch { std.json.Bad { .. } => return .None }
+    let (name, n) = read_name(doc.root())?
+    if name == "vein" { return .Some(.Vein(read_report(n)?)) }
+    if name == "editDraft" { return .Some(.EditDraft(read_draft_edit(n)?)) }
+    if !n.is_object() { return plain_msg(name) }
+    .Some(match name {
+        "hello" => .Hello(Hello {
+            app_version: str_at(n, "appVersion")?,
+            data_dir: str_at(n, "dataDir")?,
+            download_dir: str_at(n, "downloadDir")?,
+            os: str_at(n, "os")?,
+            utc_offset: n.get("utcOffset")?.as_i64()?.to_i32(),
+        })
+        "offer" => .Offer(Offer {
+            via: named(n, "via", [Via.Window, .Browser, .Clipboard, .Drop, .Command])?,
+            text: str_at(n, "text")?,
+            links: read_list(n.get("links")?, { x => read_link(x) })?,
+            quiet: bool_at(n, "quiet")?,
+            folder: str_at(n, "folder"),
+            queue: whole_at(n, "queue"),
+            start: read_start(n)?,
+        })
+        "acceptDraft" => .AcceptDraft(read_start(n)?)
+        "resume" => .Resume(ids_at(n)?)
+        "pause" => .Pause(ids_at(n)?)
+        "restart" => .Restart(ids_at(n)?)
+        "remove" => .Remove { ids: ids_at(n)?, files: bool_at(n, "files")? }
+        "editDownload" => .EditDownload { id: whole_at(n, "id")?, change: read_change(n.get("change")?)? }
+        "setQueue" => .SetQueue { ids: ids_at(n)?, queue: whole_at(n, "queue") }
+        "setCategory" => .SetCategory { ids: ids_at(n)?, category: whole_at(n, "category") }
+        "reorder" => .Reorder { ids: ids_at(n)?, before: whole_at(n, "before") }
+        "verify" => .Verify { id: whole_at(n, "id")?, algorithm: algorithm_at(n)?, expected: str_at(n, "expected")? }
+        "watch" => .Watch(whole_at(n, "id"))
+        "saveQueue" => .SaveQueue(read_queue(n)?)
+        "removeQueue" => .RemoveQueue(whole_at(n, "id")?)
+        "startQueue" => .StartQueue(whole_at(n, "id")?)
+        "stopQueue" => .StopQueue(whole_at(n, "id")?)
+        "saveCategory" => .SaveCategory(read_category(n)?)
+        "removeCategory" => .RemoveCategory(whole_at(n, "id")?)
+        "saveSite" => .SaveSite(read_site(n)?)
+        "removeSite" => .RemoveSite(whole_at(n, "id")?)
+        "setSettings" => .SetSettings(settings_from(n, ""))
+        "resetSettings" => .ResetSettings(named(n, "part", [SettingsPart.Look, .Downloads, .Network, .Browser, .System])?)
+        "host" => .Host { id: whole_at(n, "id")?, reply: read_reply(n.get("reply")?)? }
+        _ => return .None
+    })
+}
+
+/// `"quit"` has a name alone, `{"pause": {..}}` a name and what belongs to it.
+priv fn read_name(n: std.json.DocNode) -> Option<(str, std.json.DocNode)> from { n } {
+    if n.as_str() is .Some(name) { return .Some((name, n)) }
+    let it = n.fields()
+    let field = it.next(n)?
+    if n.len() == 1 { .Some((field.key_str(), field.value)) } else { .None }
+}
+
+priv fn plain_msg(name: str) -> Option<Msg> {
+    .Some(match name {
+        "closeDraft" => .CloseDraft
+        "resumeAll" => .ResumeAll
+        "pauseAll" => .PauseAll
+        "undoRemove" => .UndoRemove
+        "clearFinished" => .ClearFinished
+        "lookForFiles" => .LookForFiles
+        "resetCategories" => .ResetCategories
+        "cancelAfter" => .CancelAfter
+        "afterNow" => .AfterNow
+        "checkUpdate" => .CheckUpdate
+        "quit" => .Quit
+        _ => return .None
+    })
+}
+
+priv fn read_draft_edit(edit: std.json.DocNode) -> Option<DraftEdit> {
+    if edit.is_str() { return if edit.as_str() == .Some("lookAgain") { .Some(.LookAgain) } else { .None } }
+    let (name, n) = read_name(edit)?
+    .Some(match name {
+        "text" => .Text(n.as_str()?)
+        "choose" => .Choose { key: small_at(n, "key")?, on: bool_at(n, "on")? }
+        "chooseAll" => .ChooseAll(n.as_bool()?)
+        "name" => .Name { key: small_at(n, "key")?, name: str_at(n, "name")? }
+        "variant" => .Variant { key: small_at(n, "key")?, variant: small_at(n, "variant")? }
+        "folder" => .Folder(n.as_str())
+        "queue" => .Queue(n.as_u64())
+        "category" => .Category(n.as_u64())
+        "connections" => .Connections(small(n.as_u64()?)?)
+        "limit" => .Limit(n.as_u64()?)
+        "login" => .Login { user: str_at(n, "user")?, password: str_at(n, "password")? }
+        "checksum" => .Checksum(n.as_str()?)
+        "duplicates" => .Duplicates(one_of(n.as_str()?, [Duplicates.Number, .Replace, .Refresh, .Skip])?)
+        _ => return .None
+    })
+}
+
+priv fn read_change(change: std.json.DocNode) -> Option<DownloadChange> {
+    if change.is_str() { return .None }
+    let (name, n) = read_name(change)?
+    .Some(match name {
+        "name" => .Name(n.as_str()?)
+        "folder" => .Folder(n.as_str()?)
+        "url" => .Url(n.as_str()?)
+        "page" => .Page(n.as_str()?)
+        "headers" => .Headers(read_list(n, { x => read_header(x) })?)
+        "login" => .Login { user: str_at(n, "user")?, password: str_at(n, "password")? }
+        "connections" => .Connections(small(n.as_u64()?)?)
+        "limit" => .Limit(n.as_u64()?)
+        "checksum" => .Checksum(n.as_str()?)
+        _ => return .None
+    })
+}
+
+priv fn read_reply(reply: std.json.DocNode) -> Option<HostReply> {
+    let (name, n) = read_name(reply)?
+    .Some(match name {
+        "done" => .Done
+        "answer" => .Answer(read_answer(n)?)
+        "text" => .Text { answer: read_answer(n.get("answer")?)?, body: str_at(n, "body")? }
+        "bytes" => .Bytes { answer: read_answer(n.get("answer")?)?, hex: str_at(n, "hex")? }
+        "space" => .Space(whole_at(n, "free")?)
+        "secret" => .Secret(str_at(n, "secret")?)
+        "failed" => .Failed(read_trouble(n)?)
+        _ => return .None
+    })
+}
+
+priv fn read_report(report: std.json.DocNode) -> Option<VeinReport> {
+    let (name, n) = read_name(report)?
+    .Some(match name {
+        "opened" => .Opened { flow: whole_at(n, "flow")?, length: whole_at(n, "length")? }
+        "broken" => .Broken { flow: whole_at(n, "flow")?, trouble: read_trouble(n.get("trouble")?)? }
+        "began" => .Began { flow: whole_at(n, "flow")?, lane: whole_at(n, "lane")?, answer: read_answer(n.get("answer")?)? }
+        "moved" => .Moved(read_list(n, { x => read_place(x) })?)
+        "kept" => .Kept(read_list(n, { x => read_place(x) })?)
+        "trimmed" => .Trimmed { flow: whole_at(n, "flow")?, lane: whole_at(n, "lane")?, until: whole_at(n, "until")? }
+        "ended" => .Ended { flow: whole_at(n, "flow")?, lane: whole_at(n, "lane")?, at: whole_at(n, "at")?, end: read_end(n.get("end")?)? }
+        "closed" => .Closed(whole_at(n, "flow")?)
+        _ => return .None
+    })
+}
+
+priv fn read_end(end: std.json.DocNode) -> Option<End> {
+    let (name, n) = read_name(end)?
+    match name {
+        "full" => .Some(.Full)
+        "halted" => .Some(.Halted)
+        "failed" => .Some(.Failed(read_trouble(n)?))
+        _ => .None
+    }
+}
+
+priv fn read_place(n: std.json.DocNode) -> Option<Place> {
+    .Some(Place { flow: whole_at(n, "flow")?, lane: whole_at(n, "lane")?, at: whole_at(n, "at")? })
+}
+
+priv const TROUBLES: [TroubleKind; 16] = [.Address, .Name, .Refused, .Cut, .Silence, .Certificate, .NoTrust, .Proxy, .Status,
+    .Changed, .Redirect, .Large, .DiskFull, .Denied, .Disk, .Unable]
+
+priv fn read_trouble(n: std.json.DocNode) -> Option<Trouble> {
+    let answer = n.get("answer")?
+    .Some(Trouble {
+        kind: named(n, "kind", TROUBLES)?,
+        detail: str_at(n, "detail")?,
+        answer: if answer.is_null() { .None } else { .Some(read_answer(answer)?) },
+    })
+}
+
+priv fn read_answer(n: std.json.DocNode) -> Option<Answer> {
+    let status = whole_at(n, "status")?
+    if status > std.u16.MAX.to_u64() { return .None }
+    .Some(Answer {
+        status: status.to_u16(),
+        url: str_at(n, "url")?,
+        size: whole_at(n, "size"),
+        ranges: bool_at(n, "ranges")?,
+        etag: str_at(n, "etag")?,
+        modified: str_at(n, "modified")?,
+        media: str_at(n, "media")?,
+        disposition: str_at(n, "disposition")?,
+        retry_after: whole_at(n, "retryAfter")?,
+    })
+}
+
+priv fn read_link(n: std.json.DocNode) -> Option<Link> {
+    .Some(Link {
+        url: str_at(n, "url")?,
+        name: str_at(n, "name")?,
+        page: str_at(n, "page")?,
+        headers: read_list(n.get("headers")?, { x => read_header(x) })?,
+    })
+}
+
+priv fn read_header(n: std.json.DocNode) -> Option<Header> {
+    .Some(Header { name: str_at(n, "name")?, value: str_at(n, "value")? })
+}
+
+priv fn read_start(n: std.json.DocNode) -> Option<Start> { named(n, "start", [Start.Now, .Later]) }
+
+pub const AFTERS: [After; 4] = [.Nothing, .Quit, .Sleep, .ShutDown]
+
+pub fn read_queue(n: std.json.DocNode) -> Option<Queue> {
+    let s = n.get("schedule")?
+    let days = read_list(s.get("days")?, { x => x.as_bool() })?
+    if days.len() != 7 { return .None }
+    .Some(Queue {
+        id: whole_at(n, "id")?,
+        name: str_at(n, "name")?,
+        at_once: small_at(n, "atOnce")?,
+        running: bool_at(n, "running")?,
+        schedule: Schedule { on: bool_at(s, "on")?, days, from: small_at(s, "from")?, until: small_at(s, "until") },
+        stop_when_empty: bool_at(n, "stopWhenEmpty")?,
+        limit: whole_at(n, "limit")?,
+        after: named(n, "after", AFTERS)?,
+    })
+}
+
+pub fn read_category(n: std.json.DocNode) -> Option<Category> {
+    .Some(Category {
+        id: whole_at(n, "id")?,
+        name: str_at(n, "name")?,
+        sign: str_at(n, "sign")?,
+        folder: str_at(n, "folder")?,
+        extensions: read_list(n.get("extensions")?, { x => x.as_str() })?,
+        sites: read_list(n.get("sites")?, { x => x.as_str() })?,
+    })
+}
+
+pub fn read_site(n: std.json.DocNode) -> Option<Site> {
+    .Some(Site {
+        id: whole_at(n, "id")?,
+        host: str_at(n, "host")?,
+        connections: small_at(n, "connections")?,
+        limit: whole_at(n, "limit")?,
+        user_agent: str_at(n, "userAgent")?,
+        user: str_at(n, "user")?,
+        password: str_at(n, "password")?,
+        has_password: bool_at(n, "hasPassword")?,
+    })
+}
+
+/// Every element, or nothing when one of them is not what it should be.
+pub fn read_list<T>(n: std.json.DocNode, read: std.json.DocNode -> Option<T> from { read }) -> Option<Vec<T>> {
+    if !n.is_array() { return .None }
+    let out: Vec<T> = Vec.with_capacity(n.len())
+    let it = n.elems()
+    while it.next(n) is .Some(x) { out.push(read(x)?) }
+    .Some(out)
+}
+
+pub fn str_at(n: std.json.DocNode, key: str) -> Option<str> { n.get(key)?.as_str() }
+
+pub fn bool_at(n: std.json.DocNode, key: str) -> Option<bool> { n.get(key)?.as_bool() }
+
+pub fn whole_at(n: std.json.DocNode, key: str) -> Option<u64> { n.get(key)?.as_u64() }
+
+pub fn small_at(n: std.json.DocNode, key: str) -> Option<u32> { small(whole_at(n, key)?) }
+
+priv fn small(x: u64) -> Option<u32> { if x > std.u32.MAX.to_u64() { .None } else { .Some(x.to_u32()) } }
+
+priv fn ids_at(n: std.json.DocNode) -> Option<Vec<u64>> { read_list(n.get("ids")?, { x => x.as_u64() }) }
+
+priv fn algorithm_at(n: std.json.DocNode) -> Option<Algorithm> {
+    named(n, "algorithm", [Algorithm.Md5, .Sha1, .Sha256, .Sha512])
+}
+
+/// The one of `all` that the text at `key` names.
+pub fn named<T: std.Json + std.Clone>(n: std.json.DocNode, key: str, all: [T]) -> Option<T> { one_of(str_at(n, key)?, all) }
+
+priv fn one_of<T: std.Json + std.Clone>(name: str, all: [T]) -> Option<T> {
+    for one in all { if name_of(one) == name { return .Some(one.clone()) } }
+    .None
+}
+
+/// What a value without fields is called in the lines and in saved files.
+pub fn name_of<T: std.Json>(one: T) -> str { std.text.trim_matches(std.json.encode(one), "\"") }

@@ -1,0 +1,131 @@
+/// Which lane fetches what. The bytes that are left go to the lanes that are free, so that all of
+/// them are done at about the same time.
+namespace bloodlust_core
+
+/// What a lane is told.
+@derive(std.Eq, std.Show, std.Hash, Copy)
+pub enum LaneOrder {
+    /// Fetch from `from` to `until`, or to the end.
+    Draw { lane: u64, from: u64, until: Option<u64> }
+    Trim { lane: u64, until: u64 }
+    Halt { lane: u64 }
+}
+
+/// How fast a lane is, for those that have flowed long enough to tell.
+@derive(std.Eq, std.Show, Copy)
+pub struct Pace {
+    pub lane: u64
+    pub speed: f64
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Rules {
+    /// How many lanes there may be.
+    pub lanes: u64
+    /// No part gets smaller than this by a split.
+    pub smallest: u64
+    /// Slow lanes may be ended, and their part given to a new one.
+    pub rescue: bool
+}
+
+/// Gives work to the lanes that are free. `last_lane` counts them up.
+pub fn Plan.next_orders(mut p: Plan, rules: Rules, paces: Vec<Pace>, mut last_lane: u64) -> Vec<LaneOrder> {
+    let free = rules.lanes.saturating_sub(p.lanes())
+    if free == 0 { return [] }
+    if p.segments.any({ s => is_idle(s) }) { return p.hand_out(free, rules.smallest, mut last_lane) }
+    if p.segments.any({ s => s.trimming }) { return [] }
+    if p.divide(free, rules.smallest, paces) is .Some(order) { return [order] }
+    if p.help_slowest(rules, paces) is .Some(order) { return [order] }
+    []
+}
+
+priv fn is_idle(s: Segment) -> bool { s.lane == 0 && s.at < s.until }
+
+/// Cuts what nobody fetches into as many parts as there are free lanes, and gives each one the
+/// largest that is left.
+priv fn Plan.hand_out(mut p: Plan, free: u64, smallest: u64, mut last_lane: u64) -> Vec<LaneOrder> {
+    let idle = p.segments.count { s => is_idle(s) }
+    while idle < free {
+        let i = p.largest_idle() ?? 0
+        let s = p.segments[i]
+        // An even share of it, when all that are free would work on it.
+        let share = s.left() / (free - idle + 1)
+        let at = grid_up(s.at + std.num.max(share, smallest))
+        if s.until == NO_END || at >= s.until || s.until - at < smallest { break }
+        p.cut(i, at)
+        idle += 1
+    }
+    let out: Vec<LaneOrder> = []
+    for _ in 0..free {
+        let .Some(i) = p.largest_idle() else { break }
+        last_lane += 1
+        p.segments[i].lane = last_lane
+        let until = p.segments[i].until
+        out.push(.Draw { lane: last_lane, from: p.segments[i].at, until: if until == NO_END { .None } else { .Some(until) } })
+    }
+    out
+}
+
+/// The next multiple of the grid.
+priv fn grid_up(at: u64) -> u64 { at.saturating_add(GRID - 1) / GRID * GRID }
+
+priv fn Plan.largest_idle(p: Plan) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for i in 0..p.segments.len() {
+        let s = p.segments[i]
+        if is_idle(s) && s.left() > most {
+            best = .Some(i)
+            most = s.left()
+        }
+    }
+    best
+}
+
+/// Takes a part from the lane that would be done last.
+priv fn Plan.divide(mut p: Plan, free: u64, smallest: u64, paces: Vec<Pace>) -> Option<LaneOrder> {
+    let usual = paces.fold(0.0) { sum, x => sum + x.speed } / std.num.max(paces.len(), 1).to_f64()
+    let best: Option<u64> = .None
+    let longest = 0.0
+    for i in 0..p.segments.len() {
+        let s = p.segments[i]
+        if !s.flowing || s.until == NO_END || s.left() < 2 * smallest { continue }
+        let speed = if paces.find({ x => x.lane == s.lane }) is .Some(x) { x.speed } else { usual }
+        // One that stands still would take for ever, and the more it has left the worse.
+        let time = s.left().to_f64() / std.num.max(speed, 1.0)
+        if time > longest {
+            best = .Some(i)
+            longest = time
+        }
+    }
+    p.trim(best?, free, smallest)
+}
+
+/// Orders the lane at `i` to end earlier, so that `free` others can have as much as it keeps.
+priv fn Plan.trim(mut p: Plan, i: u64, free: u64, smallest: u64) -> Option<LaneOrder> {
+    let s = p.segments[i]
+    let until = grid_up(s.at + std.num.max(s.left() / (free + 1), smallest))
+    if until >= s.until || s.until - until < smallest { return .None }
+    p.segments[i].trimming = true
+    .Some(.Trim { lane: s.lane, until })
+}
+
+/// A lane that crawls would keep everybody waiting at the end. What it has left is shared even when
+/// that makes small parts, or given to a new connection when it is too little to share.
+priv fn Plan.help_slowest(mut p: Plan, rules: Rules, paces: Vec<Pace>) -> Option<LaneOrder> {
+    let sorted = [x.speed for x in paces]
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    if sorted.len() < 2 { return .None }
+    let slow = sorted[sorted.len() / 2] / 10.0
+    for x in paces {
+        if x.speed >= slow { continue }
+        let .Some(i) = p.of_lane(x.lane) else { continue }
+        if !p.segments[i].flowing || p.segments[i].until == NO_END { continue }
+        if p.trim(i, 1, SMALLEST_SPLIT) is .Some(order) { return .Some(order) }
+        if rules.rescue && p.segments[i].left() > 0 {
+            p.segments[i].trimming = true
+            return .Some(.Halt { lane: x.lane })
+        }
+    }
+    .None
+}

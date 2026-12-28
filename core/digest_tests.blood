@@ -1,0 +1,50 @@
+namespace bloodlust_core
+
+test "MD5 in pieces is MD5 at once" {
+    let long: u64 = 0
+    for seed in 0..400u64 {
+        let t = std.tape.fresh(seed)
+        let data = t.bytes(400)
+        if data.len() > 192 { long += 1 }
+        let h = Md5 {}
+        let at: u64 = 0
+        while at < data.len() {
+            let end = std.num.min(at + t.pick(150), data.len())
+            h.update(data.view_of()[at..end])
+            at = end
+            if end == data.len() { break }
+        }
+        assert h.finish() == std.enc.hex_str(std.crypto.md5(data))
+    }
+    // The cases reach what they are for.
+    assert long > 50
+}
+
+test "the checksums of a file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("digest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = path_in(t.path(), "a")
+        std.sys.write_text(path, "The quick brown fox jumps over the lazy dog")?
+        let told: u64 = 0
+        for (algorithm, sum) in [(Algorithm.Md5, "9e107d9d372bb6826bd81d3542a419d6"), (.Sha1, "2fd4e1c67a2d28fced849ee1bb76e7391b93eb12"),
+            (.Sha256, "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592")] {
+            assert digest_file(path, algorithm, { at => told = at; true })? == sum && told == 43
+        }
+        let long = digest_file(path, .Sha512, { _ => true })?
+        assert long.len() == 128 && long.starts_with("07e547d9586f6a73f73fbac0435ed769")
+        let stopped: Option<str> = try digest_file(path, .Md5, { _ => false })
+        let missing: Option<str> = try digest_file(path_in(t.path(), "b"), .Md5, { _ => true })
+        assert stopped is .None && missing is .None
+    }
+}
+
+test "what people paste as a checksum" {
+    let md5 = "9e107d9d372bb6826bd81d3542a419d6"
+    let sha1 = "2fd4e1c67a2d28fced849ee1bb76e7391b93eb12"
+    for text in [md5.clone(), " ${std.text.upper(md5)}\n", "md5:$md5", "MD5: $md5", "$md5  file.zip", "$md5 *file.zip"] {
+        assert read_checksum(text) is .Some(c) && c.algorithm == .Md5 && c.expected == md5
+    }
+    assert read_checksum("sha1:$sha1") is .Some(c) && c.algorithm == .Sha1 && c.expected == sha1
+    for text in ["", "abc", "${md5}0", "g${md5[1..]}", "https://example.org/$md5", "é"] { assert read_checksum(text) is .None }
+}

@@ -1,0 +1,37 @@
+/// Cuts a stream of bytes into lines.
+namespace bloodlust_core
+
+pub struct Lines {
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The rest of a line that was too long is thrown away.
+    skipping: bool = false
+}
+
+/// Hands every whole line in what was read so far to `on_line`. A line over `limit` is left out.
+pub fn Lines.feed(mut l: Lines, chunk: [u8], limit: u64, on_line: [u8] -> () from { on_line }) {
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(chunk, start, chunk.len(), '\n')
+        let part = chunk[start..end]
+        let is_end = end < chunk.len()
+        if l.held.len() + part.len() > limit {
+            l.held.clear()
+            l.skipping = true
+        }
+        if !is_end {
+            if !l.skipping { l.held.push_bytes(part) }
+            return
+        }
+        if l.skipping {
+            l.skipping = false
+        } else if l.held.len() == 0 {
+            // Most lines come whole, and need no copy.
+            on_line(part)
+        } else {
+            l.held.push_bytes(part)
+            on_line(l.held.view_of())
+        }
+        l.held.clear()
+        start = end + 1
+    }
+}

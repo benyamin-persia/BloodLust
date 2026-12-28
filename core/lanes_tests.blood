@@ -1,0 +1,119 @@
+namespace bloodlust_core
+
+priv const MIB: u64 = 1_048_576
+
+/// Downloads a file with lanes that have the given speeds, in MiB a second, and answers after how
+/// many hundredths of a second it was there.
+priv fn race(size: u64, speeds: Vec<u64>, rescue: bool) -> u64 {
+    let p = plan_of(.Some(size), [])
+    let last_lane: u64 = 0
+    let limits: Map<u64, u64> = Map.new()
+    let free = speeds.clone()
+    for tick in 0..1_000_000u64 {
+        let paces = [Pace { lane: k, speed: (limits.get_cloned(k) ?? 0).to_f64() } for k in limits.keys() if tick > 500]
+        loop {
+            let orders = p.next_orders(Rules { lanes: if tick == 0 { 1 } else { speeds.len() }, smallest: MIB, rescue }, paces, mut last_lane)
+            if orders.is_empty() { break }
+            for o in orders {
+                match o {
+                    .Draw { lane, .. } => {
+                        limits.insert(lane, free.try_pop() ?? 0)
+                        p.began(lane)
+                    }
+                    .Trim { lane, until } => p.trimmed(lane, until)
+                    .Halt { lane } => {
+                        // A new connection has another chance.
+                        let _ = limits.remove(lane)
+                        free.push(20)
+                        let _ = p.ended(lane, 0, false)
+                    }
+                }
+            }
+        }
+        for lane in limits.keys() {
+            let .Some(i) = p.of_lane(lane) else { continue }
+            let to = p.segments[i].at + (limits.get_cloned(lane) ?? 0) * MIB / 100
+            let _ = p.moved(lane, to)
+            if p.segments[i].left() == 0 {
+                let _ = p.ended(lane, to, true)
+                if limits.remove(lane) is .Some(speed) { free.push(speed) }
+            }
+        }
+        if p.is_whole() { return tick + 1 }
+    }
+    0
+}
+
+test "all lanes work to the end, whatever their speeds" {
+    // As fast as all of them together, but for a tenth.
+    let races: Vec<(Vec<u64>, u64)> = [([10, 10, 10, 10], 4_000), ([40, 1, 1, 1], 4_000), ([1, 40, 40, 40], 8_000), ([30, 20, 10, 5, 3, 2, 1, 1], 7_200), ([7], 700)]
+    for (speeds, size) in races {
+        let sum = speeds.fold(0) { a, b => a + b }
+        let best = size * 100 / sum
+        let took = race(size * MIB, speeds, false)
+        assert took >= best && took <= best + best / 10 + 20
+    }
+}
+
+test "a lane that crawls at the end is helped" {
+    // 700 KiB at a hundredth of the speed of the others would take a minute.
+    let p = plan_of(.Some(100 * MIB), [Span { from: 700 * 1024, until: 90 * MIB }])
+    let last: u64 = 0
+    let rules = Rules { lanes: 2, smallest: MIB, rescue: true }
+    assert p.next_orders(rules, [], mut last).len() == 2
+    p.began(1)
+    p.began(2)
+    let _ = p.ended(1, 100 * MIB, true)
+    let paces: Vec<Pace> = [Pace { lane: 2, speed: 1000.0 }, Pace { lane: 1, speed: 1_000_000.0 }]
+    assert p.next_orders(rules, paces, mut last) == [.Trim { lane: 2, until: 6 * GRID }]
+    // Nothing else while it has not answered.
+    assert p.next_orders(rules, paces, mut last) == []
+    p.trimmed(2, 6 * GRID)
+    assert p.next_orders(rules, paces, mut last) == [.Draw { lane: 3, from: 6 * GRID, until: .Some(700 * 1024) }]
+    p.began(3)
+    let _ = p.ended(3, 700 * 1024, true)
+    // Too little to share is given to another connection, but only when that is allowed.
+    assert p.next_orders(Rules { rescue: false, ..rules }, paces, mut last) == []
+    assert p.next_orders(rules, paces, mut last) == [.Halt { lane: 2 }]
+    let _ = p.ended(2, GRID, false)
+    assert p.next_orders(rules, paces, mut last) == [.Draw { lane: 4, from: GRID, until: .Some(6 * GRID) }]
+}
+
+test "the parts are what the rules allow" {
+    let (alone, all, fewer) = (0u64, 0u64, 0u64)
+    for seed in 0..3_000u64 {
+        let t = std.tape.fresh(seed)
+        let size = 1 + t.pick(200 * MIB)
+        let smallest = SMALLEST_SPLIT + t.pick(4 * MIB)
+        let lanes = 1 + t.pick(32)
+        let p = plan_of(.Some(size), [])
+        let last: u64 = 0
+        let orders = p.next_orders(Rules { lanes, smallest, rescue: false }, [], mut last)
+        assert orders.len() == std.num.min(lanes, last) && p.is_whole() == false
+        let parts = p.segments.len()
+        assert parts == orders.len()
+        if parts == 1 { alone += 1 } else if parts == lanes { all += 1 } else { fewer += 1 }
+        for i in 0..parts {
+            let s = p.segments[i]
+            assert s.left() >= smallest || parts == 1
+            assert s.from % GRID == 0 && s.lane != 0
+            // A lane is left out only when no part is long enough for two, borders on the grid included.
+            assert parts == lanes || s.left() < 2 * (smallest + GRID)
+            assert s.left() <= size / parts + GRID * parts || s.left() < 2 * (smallest + GRID)
+        }
+    }
+    // The cases reach what they are for.
+    assert alone > 50 && all > 50 && fewer > 50
+}
+
+test "without a size there is one lane" {
+    let p = plan_of(.None, [Span { from: 0, until: 5 }])
+    let last: u64 = 7
+    let rules = Rules { lanes: 8, smallest: MIB, rescue: true }
+    assert p.next_orders(rules, [], mut last) == [.Draw { lane: 8, from: 5, until: .None }]
+    p.began(8)
+    let _ = p.moved(8, 1 << 40)
+    assert p.next_orders(rules, [Pace { lane: 8, speed: 1.0 }, Pace { lane: 1, speed: 1000.0 }], mut last) == [] && p.size() is .None
+    let _ = p.ended(8, 1 << 40, true)
+    assert p.size() == .Some(1 << 40) && p.is_whole()
+}

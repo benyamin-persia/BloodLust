@@ -1,0 +1,293 @@
+/// The law of `own.blood`, on a real disk.
+namespace bloodlust_core
+
+priv const NOBODYS: str = "somebody's own words"
+
+/// What the lanes do with a job.
+priv fn do_it(move job: Job) -> Option<Report> needs { std.sys.Fs, std.sys.Clock } {
+    let to = std.sync.Channel.new<Input>(1)
+    let sink = to.sink()
+    let book = Book {}
+    let report = do_job(move job, mut book, sink, Stops {})
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move to)
+    report
+}
+
+test "what somebody has written over our file, or put in its place, stays where it is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        let (dir, path) = (t.path().clone(), path_in(t.path(), "x.bin"))
+        for sign in [Sign.Whole(4), .Part { safe: 0, size: .Some(4), number: 1 }, .Part { safe: 9, size: .Some(9), number: 1 }, .Part { safe: 1, size: .Some(4), number: 1 }] {
+            let own = Own { path: path.clone(), sign }
+            std.sys.write_text(path, NOBODYS)?
+            let _ = do_it(.Drop { own: own.clone() })
+            assert do_it(.Move { id: 1, own: own.clone(), folder: path_in(dir, "else"), name: "x.bin" }) is .Some(.Moved { end: .None, .. })
+            assert std.sys.Fs.read_text(path)? == NOBODYS
+        }
+        // Nor does a folder of that name go, or a link.
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.make_dir_all(path)?
+        let _ = do_it(.Drop { own: Own { path: path.clone(), sign: .Whole(0) } })
+        assert std.sys.Fs.exists(path)? && sight_of(path) is .None
+        // Our own does.
+        let mine = path_in(dir, "y.bin")
+        std.sys.write_text(mine, "1234")?
+        let _ = do_it(.Drop { own: Own { path: mine.clone(), sign: .Whole(4) } })
+        assert !std.sys.Fs.exists(mine)?
+    }
+}
+
+test "a file is written over only while it is the one that somebody has seen" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        let (dir, path, new) = (t.path().clone(), path_in(t.path(), "x.bin"), path_in(t.path(), "new"))
+        std.sys.write_text(path, "old")?
+        let seen = sight_of(path)
+        std.sys.write_text(new, "1")?
+        // As long as before, and yet another one.
+        std.sys.write_text(path, "OLD")?
+        assert place_file(new, dir, "x.bin", seen)? == "x (2).bin" && std.sys.Fs.read_text(path)? == "OLD"
+        // It is gone, so the name is free.
+        std.sys.write_text(new, "2")?
+        std.sys.Fs.remove(path)?
+        assert place_file(new, dir, "x.bin", seen)? == "x.bin" && std.sys.Fs.read_text(path)? == "2"
+        // A folder has come in its place.
+        std.sys.write_text(new, "3")?
+        let last = sight_of(path)
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.make_dir_all(path)?
+        assert place_file(new, dir, "x.bin", last)? == "x (3).bin"
+    }
+}
+
+test "the pieces of a stream go, and what somebody has put between them stays" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        for name in ["", "notes.txt", "12345", "000003x"] {
+            let folder = path_in(t.path(), "s$name.pieces")
+            std.sys.Fs.make_dir_all(folder)?
+            for piece in ["000000", "000001", "1000000", name.clone()] { if !piece.is_empty() { std.sys.write_text(path_in(folder, piece), "x")? } }
+            let _ = do_it(.DropPieces { path: folder.clone() })
+            assert std.sys.Fs.exists(folder)? == !name.is_empty()
+            if !name.is_empty() { assert [f.name.clone() for f in std.sys.Fs.list(folder)?] == [name.clone()] }
+        }
+    }
+}
+
+/// One finished file, over which somebody has written.
+priv fn changed_file() -> World {
+    let w = World.with(2, Served { size: 1_000 })
+    w.send(.Offer { value: one_link(X) })
+    w.rest()
+    w.lose("/dl/x.bin")
+    w.put_strange(w.path("/dl/x.bin"), false)
+    w
+}
+
+test "a finished file that somebody has changed is not moved, renamed or thrown away, and the person hears why" {
+    for change in [DownloadChange.Name("other.bin"), .Folder("/other")] {
+        let w = changed_file()
+        w.send(.EditDownload { id: 1, change: change.clone() })
+        w.rest()
+        assert w.window.notices.any({ n => n.message == "\"x.bin\" stays where it is." }) && w.shown(1).name == "x.bin"
+        assert w.length_at("/dl/x.bin") == .Some(7) && w.wrong == ""
+    }
+    let w = changed_file()
+    w.send(.Remove { ids: [1], files: true })
+    w.rest()
+    assert w.window.notices.any({ n => n.message == "\"x.bin\" stays where it is." }) && w.window.order.is_empty()
+    assert w.length_at("/dl/x.bin") == .Some(7) && w.trash.is_empty() && w.wrong == ""
+}
+
+test "starting over leaves a changed file alone, and says what the new one is called" {
+    // Changed before, and while the new one is on its way.
+    for is_late in [false, true] {
+        let w = if is_late { World.with(2, Served { size: 1_000 }) } else { changed_file() }
+        if is_late {
+            w.send(.Offer { value: one_link(X) })
+            w.rest()
+        }
+        w.send(.Restart { ids: [1] })
+        if is_late {
+            w.until("the new one") { w => w.shown(1).status is .Running }
+            w.lose("/dl/x.bin")
+            w.put_strange(w.path("/dl/x.bin"), false)
+        }
+        w.rest()
+        assert w.shown(1).status is .Finished && w.shown(1).name == "x (2).bin" && w.length_at("/dl/x.bin") == .Some(7) && w.wrong == ""
+        assert w.window.notices.any({ n => n.message == "\"x.bin\" was changed in the meantime, so it stays." }) == is_late
+        assert w.window.notices.any({ n => n.message == "\"x.bin\" stays where it is." }) == !is_late
+    }
+}
+
+test "the window does not put another file into the trash than the one that was looked at" {
+    let w = World.with(2, Served { size: 1_000 })
+    w.send(.Offer { value: one_link(X) })
+    w.rest()
+    w.send(.Remove { ids: [1], files: true })
+    w.until("the call") { w => w.calls.any({ c => c.1 is .Trash { .. } }) }
+    w.lose("/dl/x.bin")
+    w.put_strange(w.path("/dl/x.bin"), false)
+    w.rest()
+    assert w.trash.is_empty() && w.length_at("/dl/x.bin") == .Some(7) && w.wrong == ""
+    assert w.window.notices.any({ n => n.message == "\"x.bin\" stays where it is." })
+}
+
+priv const NO_LINKS: std.sys.IoKind = std.sys.IoKind.NotPermitted
+
+/// A disk that has no hard links. While it says so, somebody writes a file where ours shall go.
+priv layer NoLinks(rival: str): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        if !rival.is_empty() && !std.sys.Fs.exists(rival)? { std.sys.write_text(rival, NOBODYS)? }
+        fail std.sys.IoError { kind: NO_LINKS, path: "" }
+    }
+    ..
+}
+
+/// Windows: a new file in the place of a folder is refused because that is a folder, not because
+/// something is there. This disk has no hard links either.
+priv layer Windows(): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.IoError { kind: NO_LINKS, path: "" } }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let there = try std.sys.Fs.lstat(path)
+        if how is .CreateNew && there is .Ok(s) && s.kind is .Dir { fail std.sys.IoError { kind: .IsDir, path: path.clone() } }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// Two folders on two disks. When a copy is whole, somebody has written into `changed`, and `busy`
+/// cannot be removed.
+priv layer TwoDisks(changed: str, busy: str): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if from.parent() != to.parent() { fail std.sys.IoError { kind: .Other { code: 18 }, path: "" } }
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if folder_of(from) != folder_of(to) { fail std.sys.IoError { kind: .Other { code: 18 }, path: from.clone() } }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path == busy { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.remove(path)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if !changed.is_empty() { std.sys.write_text(changed, NOBODYS)? }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "without hard links a file still gets only a name that nobody has, whoever comes in between" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        let (dir, path, new) = (t.path().clone(), path_in(t.path(), "x.bin"), path_in(t.path(), "new"))
+        std.sys.write_text(new, "1")?
+        provide { NoLinks("") } { assert place_file(new, dir, "x.bin", .None)? == "x.bin" }
+        assert std.sys.Fs.read_text(path)? == "1" && !std.sys.Fs.exists(new)?
+        std.sys.write_text(new, "2")?
+        provide { NoLinks(path_in(dir, "x (2).bin")) } { assert place_file(new, dir, "x.bin", .None)? == "x (3).bin" }
+        assert std.sys.Fs.read_text(path)? == "1" && std.sys.Fs.read_text(path_in(dir, "x (2).bin"))? == NOBODYS
+        // Without the file there is nothing to name, and no empty one is left.
+        provide { NoLinks("") } { assert (try place_file(new, dir, "y.bin", .None)) is .Err(_) }
+        assert !std.sys.Fs.exists(path_in(dir, "y.bin"))?
+    }
+}
+
+test "a folder that has the name is as much in the way as a file, also on Windows" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        let dir = t.path().clone()
+        for name in ["x.bin.part", "x.bin"] { std.sys.Fs.create_dir(path_in(dir, name))? }
+        provide { Windows() } {
+            let made = claim_file(Claim { folder: dir.clone(), name: "x.bin", ending: true, part: Own { path: "", sign: .Whole(0) }, whole: .None })
+            assert made is .New { part, .. } && part == path_in(dir, "x (2).bin.part")
+            assert place_file(path_in(dir, "x (2).bin.part"), dir, "x.bin", .None)? == "x (2).bin"
+        }
+        assert std.sys.Fs.list(dir)?.count { f => f.kind is .Dir } == 2 && size_of(path_in(dir, "x (2).bin")) == .Some(0)
+    }
+}
+
+test "a move to another disk leaves a file that somebody writes into where it is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        let (path, other) = (path_in(t.path(), "x.bin"), path_in(t.path(), "other"))
+        std.sys.write_text(path, "1234")?
+        provide { TwoDisks(path, "") } { assert (try move_file(path, other, "x.bin") { false }) is .Err(_) }
+        assert std.sys.Fs.read_text(path)? == NOBODYS && std.sys.Fs.list(other)?.is_empty()
+        // One that somebody has open is not there twice in the end.
+        provide { TwoDisks("", path) } { assert (try move_file(path, other, "x.bin") { false }) is .Err(_) }
+        assert std.sys.Fs.read_text(path)? == NOBODYS && std.sys.Fs.list(other)?.is_empty()
+        provide { TwoDisks("", "") } { assert move_file(path, other, "x.bin") { false }?.0 == "x.bin" }
+        assert !std.sys.Fs.exists(path)? && std.sys.Fs.read_text(path_in(other, "x.bin"))? == NOBODYS
+    }
+}
+
+test "a shorter file from another address does not make its own unfinished file a strange one" {
+    let w = World.with(3, Served { size: 1_000_000, ranges: false, tells_size: false })
+    w.web.insert("https://b.org/x.bin", Served { size: 300_000, what: "b" })
+    w.send(.Offer { value: one_link(X) })
+    w.until("the first file") { w => (w.length_at("/dl/x.bin.part") ?? 0) > 500_000 }
+    w.send(.EditDownload { id: 1, change: .Url("https://b.org/x.bin") })
+    w.gulp = 50_000
+    w.until("safe bytes of the second file") { w => w.shown(1).size == .Some(300_000) && w.e.list.view(1) is .Some(item) && !item.spans.is_empty() }
+    w.send(.Remove { ids: [1], files: true })
+    w.rest()
+    assert w.litter().is_empty() && w.wrong == ""
+    assert !w.window.notices.any({ n => n.message.ends_with("stays where it is.") })
+}
+
+test "one that starts over under another name has nothing to write over there, and says nothing of the old file" {
+    let w = World.with(2, Served { size: 1_000 })
+    w.send(.Offer { value: one_link(X) })
+    w.rest()
+    w.put_strange(w.path("/dl/other.bin"), false)
+    w.send(.Restart { ids: [1] })
+    w.until("the old file is seen") { w => w.e.list.view(1) is .Some(item) && item.over is .Some(_) }
+    w.send(.EditDownload { id: 1, change: .Name("other.bin") })
+    assert !(w.e.list.items.any { i => i.has_file_at(w.path("/dl"), "other.bin", w.windows) })
+    w.rest()
+    assert w.shown(1).status is .Finished && w.shown(1).name == "other (2).bin" && w.wrong == ""
+    assert w.length_at("/dl/other.bin") == .Some(7) && w.length_at("/dl/x.bin") == .Some(1_000)
+    assert !w.window.notices.any({ n => n.message.contains("changed in the meantime") })
+}
+
+test "after a crash the unfinished file of a server without parts is still its own, also when the next one is shorter" {
+    let w = World.with(3, Served { size: 1_000_000, ranges: false })
+    w.gulp = 50_000
+    w.send(.Offer { value: one_link(X) })
+    w.until("safe bytes in the list on the disk") { w => w.lines().len() > 0 && w.e.list.view(1) is .Some(item) && !item.spans.is_empty() && item.view.done > 400_000 }
+    w.pass(5 * SECOND)
+    w.crash()
+    w.web.insert(X.clone(), Served { size: 300_000, ranges: false, version: 2 })
+    w.end_well()
+    assert w.shown(1).status is .Finished && w.shown(1).size == .Some(300_000) && w.wrong == ""
+    assert w.litter().is_empty()
+}
+
+test "one that comes back while its file goes to the trash is missing, whatever has its place then" {
+    for length in [0u64, 7, 1_000] {
+        let w = World.with(2, Served { size: 1_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.rest()
+        w.send(.Remove { ids: [1], files: true })
+        w.until("the call") { w => w.calls.any({ c => c.1 is .Trash { .. } }) }
+        w.send(.UndoRemove)
+        // For a moment it is still there. The window is slow today.
+        let calls = std.mem.take(mut w.calls)
+        w.until("the look") { w => !w.shown(1).missing }
+        w.calls = move calls
+        w.until("the file is in the trash") { w => w.trash.len() == 1 }
+        if length > 0 { w.put("/dl/x.bin", length) }
+        w.rest()
+        // One of the same length could be its own, put back by a person.
+        assert w.shown(1).missing == (length != 1_000) && w.wrong == ""
+    }
+}

@@ -1,0 +1,191 @@
+/// Changes to settings, queues, categories and sites.
+namespace bloodlust_core
+
+priv fn Engine.realm_id(mut e: Engine) -> u64 {
+    e.realm.last_id += 1
+    e.realm.last_id
+}
+
+priv fn Engine.realm_changed(mut e: Engine) { e.saving_realm.wanted = true }
+
+pub fn Engine.set_settings(mut e: Engine, move new: Settings) {
+    let old = std.mem.replace(mut e.settings, default_settings(e.hello.download_dir))
+    new.downloads.folder = folder_in(e.hello.download_dir, new.downloads.folder)
+    if new.browser.key.is_empty() { new.browser.key = old.browser.key.clone() }
+    // An empty password with `has_password` means the one that we have.
+    let password = std.mem.take(mut new.network.proxy.password)
+    let had = old.network.proxy.has_password
+    if !new.network.proxy.has_password {
+        password = ""
+        if had { e.keep_secret(PROXY_SECRET, "") }
+    } else if !password.is_empty() {
+        e.keep_secret(PROXY_SECRET, password)
+    }
+    let network = new.network != old.network || !password.is_empty()
+    e.settings = new
+    e.dirty.settings = true
+    e.saving_settings.wanted = true
+    if network { e.start_network() } else { e.set_limits() }
+    if e.settings.system.check_updates && !old.system.check_updates { e.clock.due = 0 }
+    e.draft_rules_changed()
+    for i in 0..e.runs.len() { e.go_on(i) }
+}
+
+pub fn Engine.save_queue(mut e: Engine, move q: Queue) {
+    q.name = plain_line(q.name)
+    q.at_once = std.num.clamp(q.at_once, 1, 50)
+    q.schedule.from = std.num.min(q.schedule.from, 1439)
+    q.schedule.until = if q.schedule.until is .Some(until) { .Some(std.num.min(until, 1439)) } else { .None }
+    if q.name.is_empty() { q.name = "Queue" }
+    if e.realm.queues.find_index({ x => x.id == q.id }) is .Some(i) {
+        let old = e.realm.queues[i].clone()
+        // Only the buttons start and stop it.
+        q.running = old.running
+        let schedule = q.schedule != old.schedule
+        let id = q.id
+        e.realm.queues[i] = move q
+        if schedule { e.schedule_changed(id) }
+    } else {
+        q.id = e.realm_id()
+        q.running = false
+        let id = q.id
+        e.realm.queues.push(move q)
+        e.schedule_changed(id)
+    }
+    e.set_limits()
+    e.queues_changed()
+}
+
+pub fn Engine.queues_changed(mut e: Engine) {
+    e.dirty.queues = true
+    e.clock.due = 0
+    e.realm_changed()
+}
+
+/// Its downloads stay in the list, in no queue. Those that would start by that are left to rest.
+pub fn Engine.remove_queue(mut e: Engine, id: u64) {
+    let .Some(i) = e.realm.queues.find_index({ q => q.id == id }) else { return }
+    let running = e.realm.queues[i].running
+    let _ = e.realm.queues.try_remove(i)
+    e.realm.marks.retain { m => m.queue != id }
+    for d in [x.view.id for x in e.list.items if x.view.queue == .Some(id)] {
+        e.put_back(d)
+        e.list.change(d) { mut item =>
+            item.view.queue = .None
+            if !running && !item.asked && item.view.status is .Waiting { item.view.status = .Resting }
+        }
+    }
+    e.forget_queue_limit(id)
+    if e.draft is .Some(d) && d.queue == .Some(id) { e.edit_draft(.Queue(.None)) }
+    e.queues_changed()
+}
+
+pub fn Engine.save_category(mut e: Engine, move c: Category) {
+    c.name = plain_line(c.name)
+    if c.name.is_empty() { c.name = "Category" }
+    c.folder = plain_line(c.folder)
+    c.extensions = clean_words(c.extensions, ". ")
+    c.sites = clean_words(c.sites, " ")
+    if e.realm.categories.find_index({ x => x.id == c.id }) is .Some(i) {
+        e.realm.categories[i] = move c
+    } else {
+        c.id = e.realm_id()
+        e.realm.categories.push(move c)
+    }
+    e.categories_changed()
+}
+
+/// Lower case, each once, without what people write around them.
+priv fn clean_words(words: Vec<str>, around: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words {
+        let word = std.text.trim_matches(std.text.ascii_lower_str(plain_line(w)), around).clone()
+        if !word.is_empty() && !out.contains(word) { out.push(word) }
+    }
+    out
+}
+
+priv fn Engine.categories_changed(mut e: Engine) {
+    e.dirty.categories = true
+    e.realm_changed()
+    e.draft_rules_changed()
+}
+
+pub fn Engine.remove_category(mut e: Engine, id: u64) {
+    let .Some(i) = e.realm.categories.find_index({ c => c.id == id }) else { return }
+    let _ = e.realm.categories.try_remove(i)
+    e.leave_categories()
+    e.categories_changed()
+}
+
+pub fn Engine.reset_categories(mut e: Engine) {
+    let new = default_categories()
+    // They get ids of their own: those of the old ones are still in downloads.
+    for c in mut new { c.id = e.realm_id() }
+    let old = std.mem.replace(mut e.realm.categories, move new)
+    let names: Map<u64, u64> = Map.new()
+    for o in old { for c in e.realm.categories { if c.name == o.name { names.insert(o.id, c.id) } } }
+    for id in [x.view.id for x in e.list.items if x.view.category is .Some(_)] {
+        e.list.change(id) { mut item => if item.view.category is .Some(c) { item.view.category = names.get_cloned(c) } }
+    }
+    e.categories_changed()
+}
+
+/// Downloads of a category that is gone are in none.
+priv fn Engine.leave_categories(mut e: Engine) {
+    let there: Set<u64> = Set.new()
+    for c in e.realm.categories { there.insert(c.id) }
+    for id in [x.view.id for x in e.list.items if x.view.category is .Some(c) && !there.contains(c)] {
+        e.list.change(id) { mut item => item.view.category = .None }
+    }
+}
+
+pub fn Engine.save_site(mut e: Engine, move s: Site) {
+    s.host = clean_host(s.host)
+    if s.host.is_empty() { return e.notice(.Bad, "A site needs a name.", "Such as example.org, or a pattern with a star.", .None) }
+    s.connections = std.num.min(s.connections, 32)
+    s.user_agent = plain_line(s.user_agent)
+    s.user = plain_line(s.user)
+    let password = std.mem.take(mut s.password)
+    if s.user.is_empty() { s.has_password = false }
+    let known = e.realm.sites.find_index({ x => x.id == s.id })
+    if known is .None { s.id = e.realm_id() }
+    if !s.has_password { password = "" }
+    s.has_password = s.has_password && (!password.is_empty() || (known is .Some(i) && e.realm.sites[i].has_password))
+    let had = known is .Some(i) && e.realm.sites[i].has_password
+    if !password.is_empty() || (had && !s.has_password) { e.keep_secret(site_secret(s.id), password) }
+    if known is .Some(i) { e.realm.sites[i] = move s } else { e.realm.sites.push(move s) }
+    e.sites_changed()
+}
+
+/// A host or a pattern, from whatever a person has pasted.
+priv fn clean_host(text: str) -> str {
+    let low = std.text.ascii_lower_str(plain_line(text))
+    let from = if find_text(low, "://", 0) is .Some(at) { at + 3 } else { 0 }
+    let end = low.len()
+    while end > from && low.byte(end - 1) == '/' { end -= 1 }
+    low[from..end].clone()
+}
+
+pub fn Engine.remove_site(mut e: Engine, id: u64) {
+    let .Some(i) = e.realm.sites.find_index({ s => s.id == id }) else { return }
+    if e.realm.sites[i].has_password { e.keep_secret(site_secret(id), "") }
+    let _ = e.realm.sites.try_remove(i)
+    e.forget_site_limit(id)
+    e.sites_changed()
+}
+
+priv fn Engine.sites_changed(mut e: Engine) {
+    e.dirty.sites = true
+    e.realm_changed()
+    e.set_limits()
+    let stale: Vec<u64> = []
+    for r in e.runs {
+        if r.flow == 0 || r.stream is .Some(_) { continue }
+        let .Some(item) = e.list.view(r.id) else { continue }
+        // Opened again, it goes by the new rules. From a server without parts that would cost all that is
+        // there, so there they count from the next start on.
+        if e.realm.site_id_of(item.view.url) != r.site && item.view.resumable == .Some(true) { stale.push(r.id) }
+    }
+    for id in stale { e.put_back(id) }
+}

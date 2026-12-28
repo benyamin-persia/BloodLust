@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>BloodLust</string>
+	<key>CFBundleExecutable</key>
+	<string>bloodlust</string>
+	<key>CFBundleIconFile</key>
+	<string>bloodlust.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.yappologistic.BloodLust</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>BloodLust</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>io.github.yappologistic.BloodLust</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>bloodlust</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>@MACOS_FLOOR@</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>

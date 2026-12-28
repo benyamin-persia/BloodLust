@@ -1,0 +1,208 @@
+/// The map of one file: which bytes are there, which are safe, and who fetches the rest.
+///
+/// Always true, and proven in `segments_tests.blood`:
+/// - The segments cover the file from 0 to its end, sorted, without a gap and without an overlap.
+/// - No byte is given to two lanes at once.
+/// - What `spans` claims was written, and then brought to the disk.
+namespace bloodlust_core
+
+/// Lanes end at multiples of this. It is what a disk likes, and makes a map easy to read.
+pub const GRID: u64 = 65_536
+/// No part is ever split into pieces smaller than this.
+pub const SMALLEST_SPLIT: u64 = 262_144
+/// The end of a file whose size nobody knows.
+pub const NO_END: u64 = std.u64.MAX
+
+/// From `from` to `at` is written, up to `kept` it survives a power cut, up to `until` it is wanted.
+@derive(std.Eq, std.Show, std.Hash, Copy)
+pub struct Segment {
+    pub from: u64
+    pub kept: u64
+    pub at: u64
+    pub until: u64
+    /// Who fetches it, or 0.
+    pub lane: u64 = 0
+    /// The server has answered, and bytes come.
+    pub flowing: bool = false
+    /// It was asked to end earlier and has not said where yet.
+    pub trimming: bool = false
+}
+
+pub fn Segment.left(s: Segment) -> u64 { s.until - s.at }
+
+/// Where a lane was when it ended. The next `Kept` names it once more.
+@derive(std.Eq, std.Show, std.Hash, Copy)
+priv struct LastWord {
+    lane: u64
+    at: u64
+}
+
+@derive(std.Eq, std.Show, std.Hash)
+pub struct Plan {
+    pub segments: Vec<Segment>
+    ended: Vec<LastWord> = []
+}
+
+priv fn untouched(from: u64, until: u64) -> Segment { Segment { from, kept: from, at: from, until } }
+
+/// The map of a file that has `spans` already. They may come from an old file, so they are held to
+/// the size and to each other.
+pub fn plan_of(size: Option<u64>, spans: Vec<Span>) -> Plan {
+    let end = size ?? NO_END
+    let segments: Vec<Segment> = []
+    let from: u64 = 0
+    let there: u64 = 0
+    for s in spans {
+        let until = std.num.min(s.until, end)
+        if s.from < there || until <= s.from { continue }
+        if s.from > there || s.from == 0 {
+            if s.from > 0 { segments.push(Segment { from, kept: there, at: there, until: s.from }) }
+            from = s.from
+        }
+        there = until
+    }
+    if segments.is_empty() || from < end { segments.push(Segment { from, kept: there, at: there, until: end }) }
+    Plan { segments }
+}
+
+/// What is safe on the disk, for the ledger.
+pub fn Plan.spans(p: Plan) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for s in p.segments {
+        if s.kept == s.from { continue }
+        let n = out.len()
+        if n > 0 && out[n - 1].until == s.from { out[n - 1].until = s.kept } else { out.push(Span { from: s.from, until: s.kept }) }
+    }
+    out
+}
+
+/// The end of the file, when it is known.
+pub fn Plan.size(p: Plan) -> Option<u64> {
+    let end = p.segments[p.segments.len() - 1].until
+    if end == NO_END { .None } else { .Some(end) }
+}
+
+/// The server says how long the file is, after all.
+pub fn Plan.set_size(mut p: Plan, size: u64) {
+    let last = p.segments.len() - 1
+    if p.segments[last].until == NO_END { p.segments[last].until = std.num.max(size, p.segments[last].at) }
+}
+
+/// Bytes that are written.
+pub fn Plan.here(p: Plan) -> u64 {
+    let sum: u64 = 0
+    for s in p.segments { sum += s.at - s.from }
+    sum
+}
+
+pub fn Plan.is_whole(p: Plan) -> bool { p.segments.all { s => s.at == s.until } }
+
+/// Lanes that work on it, also those that were told to end.
+pub fn Plan.lanes(p: Plan) -> u64 { p.segments.count { s => s.lane != 0 } }
+
+pub fn Plan.of_lane(p: Plan, lane: u64) -> Option<u64> { p.segments.find_index { s => s.lane == lane } }
+
+/// The file is shorter than the map says: somebody else had a hand in it.
+pub fn Plan.clip(mut p: Plan, length: u64) {
+    for s in mut p.segments {
+        s.at = std.num.min(s.at, std.num.max(s.from, length))
+        s.kept = std.num.min(s.kept, s.at)
+    }
+}
+
+/// Cuts the segment at `i`, which nobody works on, in two.
+pub fn Plan.cut(mut p: Plan, i: u64, at: u64) {
+    let until = p.segments[i].until
+    p.segments[i].until = at
+    p.segments.push(untouched(at, until))
+    let k = p.segments.len() - 1
+    while k > i + 1 {
+        p.segments.swap(k, k - 1)
+        k -= 1
+    }
+}
+
+pub fn Plan.began(mut p: Plan, lane: u64) { if p.of_lane(lane) is .Some(i) { p.segments[i].flowing = true } }
+
+/// Answers how many bytes are new.
+pub fn Plan.moved(mut p: Plan, lane: u64, at: u64) -> u64 {
+    let .Some(i) = p.of_lane(lane) else { return 0 }
+    let old = p.segments[i].at
+    p.segments[i].at = std.num.clamp(at, old, p.segments[i].until)
+    p.segments[i].at - old
+}
+
+/// The lane ends at `until`. The rest is free for another one.
+pub fn Plan.trimmed(mut p: Plan, lane: u64, until: u64) {
+    let .Some(i) = p.of_lane(lane) else { return }
+    p.segments[i].trimming = false
+    let end = std.num.max(until, p.segments[i].at)
+    if end < p.segments[i].until { p.cut(i, end) }
+}
+
+/// The last word about a lane. `full` says that the server had no more, which is how the size of a
+/// file becomes known that nobody knew. Answers how many bytes are new.
+pub fn Plan.ended(mut p: Plan, lane: u64, at: u64, full: bool) -> u64 {
+    let more = p.moved(lane, at)
+    let .Some(i) = p.of_lane(lane) else { return 0 }
+    p.segments[i].lane = 0
+    p.segments[i].flowing = false
+    p.segments[i].trimming = false
+    // One that wrote nothing has nothing to make safe, and its place would mean the segment before.
+    if p.segments[i].at > p.segments[i].from { p.ended.push(LastWord { lane, at: p.segments[i].at }) }
+    if full && p.segments[i].until == NO_END { p.segments[i].until = p.segments[i].at }
+    more
+}
+
+/// Everything that this lane has written up to `at` is safe.
+pub fn Plan.kept(mut p: Plan, lane: u64, at: u64) -> u64 {
+    let more = p.moved(lane, at)
+    if p.of_lane(lane) is .Some(i) {
+        // Bytes before its start were written by lanes that ended before it.
+        if at > p.segments[i].kept { p.segments[i].kept = std.num.min(at, p.segments[i].at) }
+    } else if p.ended.find_index({ w => w.lane == lane }) is .Some(w) {
+        let last = p.ended[w].at
+        let _ = p.ended.try_remove(w)
+        if p.segments.find_index({ s => s.from < last && last <= s.until }) is .Some(i) {
+            p.segments[i].kept = std.num.max(p.segments[i].kept, last)
+        }
+    }
+    p.tidy()
+    more
+}
+
+/// The file is closed, and all of it is safe.
+pub fn Plan.settle(mut p: Plan) {
+    for s in mut p.segments { s.kept = s.at }
+    p.free()
+}
+
+/// The file broke. What was not safe yet may be lost.
+pub fn Plan.lose(mut p: Plan) {
+    for s in mut p.segments { s.at = s.kept }
+    p.free()
+}
+
+priv fn Plan.free(mut p: Plan) {
+    for s in mut p.segments {
+        s.lane = 0
+        s.flowing = false
+        s.trimming = false
+    }
+    p.ended = []
+    p.tidy()
+}
+
+/// Joins what is safe with what comes after it, so that the map does not grow with the time.
+priv fn Plan.tidy(mut p: Plan) {
+    let out: Vec<Segment> = Vec.with_capacity(p.segments.len())
+    for s in p.segments {
+        let n = out.len()
+        if n > 0 && out[n - 1].kept == out[n - 1].until && out[n - 1].lane == 0 {
+            out[n - 1] = Segment { from: out[n - 1].from, ..s }
+        } else {
+            out.push(s)
+        }
+    }
+    p.segments = move out
+}

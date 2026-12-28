@@ -1,0 +1,210 @@
+/// A download from its link to the file, one matter at a time.
+namespace bloodlust_core
+
+pub fn one_link(url: str) -> Offer { Offer { via: .Window, text: url.clone(), links: [], quiet: true, folder: .None, queue: .None, start: .Now } }
+
+/// A world with this at `https://a.org/x.bin`.
+pub fn World.with(seed: u64, move s: Served) -> World {
+    let w = World.new(seed)
+    w.web.insert(X.clone(), move s)
+    w.open()
+    w
+}
+
+pub const X: str = "https://a.org/x.bin"
+
+/// What the window shows of download `id`, or one with id 0.
+pub fn World.shown(w: World, id: u64) -> Download {
+    if w.window.downloads.get_view(id) is .Some(d) { return d.to_owned() }
+    Download {
+        id: 0, kind: .File, name: "", folder: "", url: "", page: "", status: .Resting, fault: .None, retry_at: 0, size: .None, done: 0,
+        resumable: .None, queue: .None, category: .None, connections: 0, limit: 0, user: "", headers: [], added: 0, finished: 0, ran: 0,
+        missing: false, checksum: .None,
+    }
+}
+
+/// Goes on until this is true. Blames the world when it never is.
+pub fn World.until(mut w: World, what: str, true_now: World -> bool from { true_now }) {
+    for _ in 0..20_000u64 {
+        if true_now(w) { return }
+        if !w.step() { break }
+    }
+    if !true_now(w) { w.blame("never: $what") }
+}
+
+/// Until `id` runs and at least `bytes` of it are here.
+pub fn World.until_here(mut w: World, id: u64, bytes: u64) {
+    w.until("$bytes bytes of $id") { w =>
+        w.shown(id).status is .Running && w.e.run_of(id) is .Some(i) && (w.e.runs[i].plan.here() >= bytes || w.e.runs[i].stream_length() >= bytes)
+    }
+}
+
+pub fn World.any_file(w: World, part: str) -> bool { w.files().any({ path => path.contains(part) }) }
+
+test "a file comes in whole, with its name from the server" {
+    let w = World.new(1)
+    w.open()
+    w.web.insert("https://a.org/get?id=7", Served { size: 5_000_000, disposition: "attachment; filename=\"book.pdf\"" })
+    w.send(.Offer { value: one_link("https://a.org/get?id=7") })
+    w.rest()
+    assert w.wrong == ""
+    let d = w.shown(1)
+    assert d.status is .Finished
+    assert d.name == "book.pdf" && d.done == 5_000_000
+}
+
+test "a person's pause holds when the window closes at once" {
+    for seed in 0..40u64 {
+        let w = World.with(seed, Served { size: 9_000_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(1, 1)
+        w.send(.Pause { ids: [1] })
+        for _ in 0..seed % 4 { let _ = w.step() }
+        w.quit()
+        w.open()
+        w.rest()
+        assert w.wrong == ""
+        assert w.shown(1).status is .Paused
+        w.send(.Resume { ids: [1] })
+        w.rest()
+        assert w.shown(1).status is .Finished
+    }
+}
+
+test "what failed stays failed when the window closes at once" {
+    for seed in 0..40u64 {
+        let w = World.with(seed, Served { size: 9_000_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(1, 1)
+        if w.lanes.is_empty() { continue }
+        let _ = w.web.modify(X) { mut s => s.version += 1 }
+        w.trouble = 100
+        w.until("a cut") { w => w.lanes.is_empty() }
+        w.trouble = 0
+        w.until("a fault") { w => w.shown(1).status is .Failed }
+        w.quit()
+        w.open()
+        w.rest()
+        assert w.wrong == ""
+        assert w.shown(1).status is .Failed
+    }
+}
+
+/// Everything ends, and every file is there and whole.
+pub fn World.end_well(mut w: World) {
+    w.trouble = 0
+    w.send(.ResumeAll)
+    w.rest()
+    w.check_files()
+    w.check_end()
+}
+
+test "after a restart and a power cut, no old line speaks for the new file" {
+    for seed in 0..60u64 {
+        let w = World.with(seed, Served { size: 9_000_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(1, 2_000_000)
+        w.send(.Pause { ids: [1] })
+        w.rest()
+        // The ledger stays as old as it is, so nothing may be written over what it speaks of.
+        w.ledger_stuck = true
+        w.send(.Restart { ids: [1] })
+        for _ in 0..300u64 { let _ = w.step() }
+        assert w.shown(1).status is .Preparing && w.length_at("/dl/x.bin.part") == .Some(0)
+        w.crash()
+        w.ledger_stuck = false
+        w.end_well()
+        assert w.wrong == ""
+    }
+}
+
+test "a file whose size nobody says is done when there is nothing behind it" {
+    for seed in 0..60u64 {
+        let w = World.with(seed, Served { size: 900_000, tells_size: false })
+        w.send(.Offer { value: one_link(X) })
+        // All of it is there, but nobody has said yet that this is the end.
+        w.until("all bytes") { w => w.shown(1).status is .Finished || w.e.run_of(1) is .Some(i) && w.e.runs[i].plan.spans() == [Span { from: 0, until: 900_000 }] }
+        for _ in 0..seed % 12 { let _ = w.step() }
+        w.crash()
+        w.end_well()
+        assert w.wrong == ""
+        assert w.shown(1).size == .Some(900_000)
+    }
+}
+
+test "an unfinished file that somebody has changed stays as it is, and another one is made" {
+    for length in [0u64, 1_000] {
+        for seed in 0..30u64 {
+            let w = World.with(seed, Served { size: 9_000_000 })
+            w.gulp = 400_000
+            w.send(.Offer { value: one_link(X) })
+            w.until_here(1, 2_000_000)
+            w.send(.Pause { ids: [1] })
+            w.rest()
+            if w.shown(1).done == 9_000_000 { continue }
+            w.on_file(w.path("/dl/x.bin.part")) { mut f => f.cut(length) }
+            w.send(.Resume { ids: [1] })
+            // The line about the old one must not speak for the new one when the power goes.
+            if seed % 2 == 0 {
+                w.until("the end of the file") { w => (w.length_at("/dl/x (2).bin.part") ?? 0) >= 4_000_000 }
+                w.crash()
+            }
+            w.end_well()
+            assert w.wrong == ""
+            assert w.length_at("/dl/x.bin.part") == .Some(length) && w.length_at("/dl/x (2).bin.part") is .None
+        }
+    }
+}
+
+test "a file that somebody cuts while it is written is filled up again" {
+    for seed in 0..30u64 {
+        let w = World.with(seed, Served { size: 9_000_000 })
+        w.gulp = 400_000
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(1, 2_000_000)
+        w.send(.Pause { ids: [1] })
+        w.rest()
+        if w.shown(1).done == 9_000_000 { continue }
+        w.send(.Resume { ids: [1] })
+        w.until("the room") { w => w.e.runs.len() > 0 && w.e.runs[0].phase is .Space }
+        w.on_file(w.path("/dl/x.bin.part")) { mut f => f.cut(1_000) }
+        w.end_well()
+        assert w.wrong == ""
+    }
+}
+
+test "a server that has less than it said does not get asked for ever" {
+    let w = World.with(3, Served { size: 5_000_000 })
+    w.send(.Offer { value: one_link(X) })
+    w.until("a claim") { w => w.e.runs.len() > 0 && w.e.runs[0].phase is .Claim }
+    w.web.insert(X.clone(), Served { size: 0, what: X.clone() })
+    w.rest()
+    assert w.wrong == ""
+    assert w.shown(1).status is .Failed
+}
+
+test "a file that cannot get its name fails, and can be started again" {
+    for seed in 0..20u64 {
+        let w = World.with(seed, Served { size: 100_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.until("a file that waits for its name") { w => w.e.runs.len() > 0 && w.e.runs[0].phase is .Place }
+        w.lose("/dl/x.bin.part")
+        w.rest()
+        assert w.shown(1).status is .Failed
+        w.end_well()
+        assert w.wrong == ""
+    }
+}
+
+test "one that is stopped while its file is made leaves no file behind" {
+    for seed in 0..60u64 {
+        let w = World.with(seed, Served { size: 100_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.until("a claim") { w => w.e.runs.len() > 0 && w.e.runs[0].phase is .Claim }
+        w.send(if seed % 3 == 0 { .Remove { ids: [1], files: true } } else if seed % 3 == 1 { .Remove { ids: [1], files: false } } else { .Restart { ids: [1] } })
+        w.rest()
+        w.quit()
+        assert w.wrong == ""
+        assert !w.any_file(".part")
+    }
+}

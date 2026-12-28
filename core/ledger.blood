@@ -1,0 +1,386 @@
+/// `ledger.log`: the list of downloads as a file that only grows. One line says one change, so
+/// writing a change costs the same whatever the length of the list. At the start the lines are
+/// folded to the list, and now and then the file is written anew without what is stale.
+///
+/// `{"p":{"id":7,..}}` puts a download, new ones at the end. `{"d":[7]}` takes some away.
+/// `{"m":{"ids":[7],"before":3}}` moves some. `{"n":7}` is the highest id that was ever used.
+///
+/// A line is believed after a crash, so it may never say more than the disk has. What it says, and what
+/// has happened before it is written:
+///
+///     part                   the file was made, and whoever was said to have it gives it up in the
+///                            same batch (`Engine.claimed`)
+///     spans                  the veins have brought the bytes to the disk (`Plan.kept`, `Plan.settle`)
+///     stream                 the pieces are in the file, and it was brought to the disk (`join_piece`)
+///     finished, and a name   the file is closed, whole, and has the name (`Engine.finish`)
+///     another place          the file is there (`Engine.moved_file`)
+///     missing                somebody has looked, or another file has taken the place
+///     checksum.found         all of the file was read (`Engine.checked`, `Engine.digested`)
+///     size, sameAs           the server has said so (`Engine.settle`)
+///     hasPassword            nothing: a keyring that refuses says so to the person, and without the
+///                            password the server asks for it again
+///
+/// The other way round, the disk may lose what an old line still says: a file that is thrown away, cut
+/// or made anew. So a line about bytes is held against the length of the file at every start of a run
+/// (`Sign.fits`), and a new file grows only when the line says that nothing is there (`Engine.claimed`,
+/// then `Engine.known`). A longer file would hide the difference for ever.
+///
+/// What was done and not written yet is not lost, with one exception: a finished file that was moved
+/// or thrown away in the moment before a crash is still looked for in its old place. If another one
+/// has got this place by then, the line stands for that file.
+namespace bloodlust_core
+
+/// Bytes of a file that are on the disk for sure.
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct Span {
+    pub from: u64
+    pub until: u64
+}
+
+/// How far the file of a stream is put together.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Joined {
+    /// The address of the list of pieces, or empty when it is not known yet.
+    pub list: str
+    /// Which quality it is, as `Variant.label` has it. Empty for the best.
+    pub label: str
+    /// Pieces of all that are in the file.
+    pub pieces: u64
+    /// Length of the file with these pieces.
+    pub length: u64
+    /// Pieces in all.
+    pub whole: u64
+}
+
+/// The bytes of a run that are on the disk for sure: of a file, or of a stream.
+pub struct Safe {
+    pub spans: Vec<Span>
+    pub stream: Option<Joined>
+}
+
+/// The only way that bytes get into a line.
+pub fn Item.holds(mut item: Item, safe: Safe) {
+    if safe.stream is .Some(j) { item.stream = .Some(j.clone()) } else { item.spans = safe.spans.clone() }
+}
+
+/// Nothing of the stream is there. Only the quality stays chosen.
+pub fn afresh(j: Option<Joined>) -> Option<Joined> {
+    let .Some(old) = j else { return .None }
+    .Some(Joined { list: "", label: old.label.clone(), pieces: 0, length: 0, whole: 0 })
+}
+
+/// One download, as the core keeps it.
+@derive(std.Eq, std.Show)
+pub struct Item {
+    /// What the window sees of it.
+    pub view: Download
+    /// What the server has to say again about the file, before a part of it is asked for.
+    pub same_as: str = ""
+    /// It has another address now than the one that all of this is from, and no answer from there yet.
+    pub elsewhere: bool = false
+    /// Sorted, with gaps between them.
+    pub spans: Vec<Span> = []
+    pub stream: Option<Joined> = .None
+    /// The unfinished file, or empty before it was made. It keeps its name when the download gets
+    /// another one.
+    pub part: str = ""
+    /// `Sight.number` of it.
+    pub part_number: u64 = 0
+    /// The name is settled: a person or the server has said it.
+    pub named: bool = false
+    /// The name comes from whoever gave the link. Only the server knows better.
+    pub given: bool = false
+    /// The folder and the category are settled, and not a guess from the address any more.
+    pub placed: bool = false
+    /// The file under its name, which may be written over when it is still like this. That goes for the
+    /// place and not for the download, see `Item.goes_to` and `Item.lose_place`.
+    pub over: Option<Sight> = .None
+    /// The person knows that it is a web page.
+    pub page_ok: bool = false
+    /// There is a password for it in the keyring.
+    pub has_password: bool = false
+    /// A person has started it, so it does not wait for its queue. Not saved.
+    pub asked: bool = false
+    /// A run or a move still works on it, so nothing else may start. Not saved.
+    pub held: bool = false
+    /// The date that the server gave the file, or 0.
+    pub modified: i64 = 0
+    /// When it tries again, as `Engine.retries` has it. Not saved.
+    pub retry_due: u64 = 0
+    /// Tries in a row that brought nothing. Not saved.
+    pub tries: u32 = 0
+    /// What its last line in the file said, as a hash. Not saved.
+    pub line: u64 = 0
+    /// When the server was asked about it, or 0. Not saved.
+    pub looked: i64 = 0
+}
+
+/// `Item` in the file. What is empty for most downloads is left out.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Saved {
+    id: u64
+    status: Status
+    url: str
+    name: str
+    folder: str
+    added: i64
+    @std.Json(omit_empty: true) kind: Option<Kind>
+    @std.Json(omit_empty: true) page: str
+    @std.Json(omit_empty: true) fault: Option<Fault>
+    @std.Json(omit_empty: true) size: Option<u64>
+    @std.Json(omit_empty: true) resumable: Option<bool>
+    @std.Json(omit_empty: true) queue: Option<u64>
+    @std.Json(omit_empty: true) category: Option<u64>
+    @std.Json(omit_empty: true) connections: Option<u32>
+    @std.Json(omit_empty: true) limit: Option<u64>
+    @std.Json(omit_empty: true) user: str
+    @std.Json(omit_empty: true) headers: Vec<Header>
+    @std.Json(omit_empty: true) finished: Option<i64>
+    @std.Json(omit_empty: true) ran: Option<u64>
+    @std.Json(omit_empty: true) missing: Option<bool>
+    @std.Json(omit_empty: true) checksum: Option<Checksum>
+    @std.Json(omit_empty: true) same_as: str
+    @std.Json(omit_empty: true) elsewhere: Option<bool>
+    @std.Json(omit_empty: true) spans: Vec<Span>
+    @std.Json(omit_empty: true) stream: Option<Joined>
+    @std.Json(omit_empty: true) part: str
+    @std.Json(omit_empty: true) part_number: Option<u64>
+    @std.Json(omit_empty: true) modified: Option<i64>
+    @std.Json(omit_empty: true) named: Option<bool>
+    @std.Json(omit_empty: true) given: Option<bool>
+    @std.Json(omit_empty: true) placed: Option<bool>
+    @std.Json(omit_empty: true) over: Option<Sight>
+    @std.Json(omit_empty: true) page_ok: Option<bool>
+    @std.Json(omit_empty: true) has_password: Option<bool>
+}
+
+priv fn unless<T: std.Eq + std.Clone>(x: T, usual: T) -> Option<T> { if x == usual { .None } else { .Some(x.clone()) } }
+
+/// What a status is after the program has ended. What ran waits to go on.
+pub fn status_at_rest(s: Status) -> Status {
+    match s {
+        .Preparing | .Running | .Retrying | .Finishing | .Waiting => .Waiting
+        .Resting | .Paused | .Finished | .Failed => s
+    }
+}
+
+priv fn to_saved(item: Item) -> Saved {
+    let v = item.view.clone()
+    let status = status_at_rest(v.status)
+    let sum: Option<Checksum> = if v.checksum is .Some(c) { .Some(Checksum { read: .None, ..c.clone() }) } else { .None }
+    Saved {
+        id: v.id, status, url: v.url, name: v.name, folder: v.folder, added: v.added,
+        kind: unless(v.kind, .File), page: v.page, fault: if status is .Failed { v.fault } else { .None },
+        size: v.size, resumable: v.resumable, queue: v.queue, category: v.category,
+        connections: unless(v.connections, 0), limit: unless(v.limit, 0), user: v.user, headers: v.headers,
+        finished: unless(v.finished, 0), ran: unless(v.ran, 0), missing: unless(v.missing, false), checksum: sum, same_as: item.same_as.clone(),
+        elsewhere: unless(item.elsewhere, false),
+        spans: item.spans.clone(), stream: item.stream.clone(), part: item.part.clone(), part_number: unless(item.part_number, 0), modified: unless(item.modified, 0),
+        named: unless(item.named, false), given: unless(item.given, false), placed: unless(item.placed, false),
+        over: item.over, page_ok: unless(item.page_ok, false),
+        has_password: unless(item.has_password, false),
+    }
+}
+
+/// Bytes that are in the file of an unfinished download.
+pub fn there_of(spans: Vec<Span>, stream: Option<Joined>) -> u64 {
+    if stream is .Some(j) { return j.length }
+    let sum: u64 = 0
+    for s in spans { sum = sum.saturating_add(s.until.saturating_sub(s.from)) }
+    sum
+}
+
+priv fn from_saved(move s: Saved) -> Item {
+    let done = if s.status is .Finished { s.size ?? 0 } else { there_of(s.spans, s.stream) }
+    Item {
+        view: Download {
+            id: s.id, kind: s.kind ?? .File, name: s.name, folder: s.folder, url: s.url, page: s.page,
+            status: s.status, fault: s.fault, retry_at: 0, size: s.size, done, resumable: s.resumable,
+            queue: s.queue, category: s.category, connections: s.connections ?? 0, limit: s.limit ?? 0,
+            user: s.user, headers: s.headers, added: s.added, finished: s.finished ?? 0, ran: s.ran ?? 0,
+            missing: s.missing ?? false, checksum: s.checksum,
+        }
+        same_as: s.same_as
+        elsewhere: s.elsewhere ?? false
+        spans: s.spans
+        stream: s.stream
+        part: s.part
+        part_number: s.part_number ?? 0
+        modified: s.modified ?? 0
+        named: s.named ?? false
+        given: s.given ?? false
+        placed: s.placed ?? false
+        over: s.over
+        page_ok: s.page_ok ?? false
+        has_password: s.has_password ?? false
+    }
+}
+
+pub fn put_line(item: Item, mut out: std.bytes.Bytes) {
+    out.push_str("{\"p\":")
+    out.push_str(std.json.encode(to_saved(item)))
+    out.push_str("}\n")
+}
+
+pub fn gone_line(ids: Vec<u64>, mut out: std.bytes.Bytes) { out.push_str("{\"d\":${std.json.encode(ids)}}\n") }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Move {
+    ids: Vec<u64>
+    before: Option<u64>
+}
+
+pub fn move_line(ids: Vec<u64>, before: Option<u64>, mut out: std.bytes.Bytes) {
+    out.push_str("{\"m\":${std.json.encode(Move { ids: ids.clone(), before })}}\n")
+}
+
+/// `order` with `ids` moved in front of `before`, or to the end. They keep the order among
+/// themselves that `ids` has. Ids that are not in `order` are left out.
+pub fn moved_order(order: Vec<u64>, ids: Vec<u64>, before: Option<u64>) -> Vec<u64> {
+    let there: Set<u64> = Set.new()
+    for id in order { there.insert(id) }
+    let going: Set<u64> = Set.new()
+    let block = [id for id in ids if there.contains(id) && going.insert(id)]
+    let out: Vec<u64> = Vec.with_capacity(order.len())
+    // The one in front of which they go may be one of them: then the next that stays takes its part.
+    let due = false
+    let placed = false
+    for id in order {
+        if before == .Some(id) { due = true }
+        if going.contains(id) { continue }
+        if due && !placed {
+            out.append_copy(block)
+            placed = true
+        }
+        out.push(id)
+    }
+    if !placed { out.append_copy(block) }
+    out
+}
+
+/// What the lines of a file say, without having read the downloads themselves.
+pub struct Folded {
+    /// The place in the file of the last line of each download, in order.
+    pub live: Vec<Span>
+    pub last_id: u64 = 0
+    /// Whole lines of the file.
+    pub lines: u64 = 0
+    /// The length without a line that was cut off at the end.
+    pub sound: u64 = 0
+    /// Whole lines that say nothing we know.
+    pub damaged: u64 = 0
+}
+
+priv const PUT_START: [u8; 11] = b"{\"p\":{\"id\":"
+
+/// Reads the id of a line that puts a download. It is always the first field.
+priv fn put_id(line: [u8]) -> Option<u64> {
+    if !line.starts_with(PUT_START) { return .None }
+    let id: u64 = 0
+    let at: u64 = 11
+    while at < line.len() && line[at] >= '0' && line[at] <= '9' && at < 31 {
+        id = id.wrapping_mul(10).wrapping_add((line[at] - '0').to_u64())
+        at += 1
+    }
+    if at == 11 || line[line.len() - 1] != '}' { .None } else { .Some(id) }
+}
+
+/// A download on the list, from the line that brought it on. One that has gone and come back is a
+/// new entry at the end.
+@derive(Copy)
+priv struct Entry {
+    id: u64
+    since: u64
+}
+
+@derive(Copy)
+priv struct Last {
+    since: u64
+    line: Span
+}
+
+priv struct Fold {
+    last: Map<u64, Last>
+    order: Vec<Entry>
+}
+
+priv fn Fold.is_live(f: Fold, e: Entry) -> bool {
+    if f.last.get_view(e.id) is .Some(l) { l.since == e.since } else { false }
+}
+
+priv fn Fold.put(mut f: Fold, id: u64, line: Span) {
+    let since = if f.last.get_cloned(id) is .Some(l) { l.since } else { line.from }
+    if !f.last.contains(id) { f.order.push(Entry { id, since }) }
+    f.last.insert(id, Last { since, line })
+}
+
+priv fn Fold.shift(mut f: Fold, ids: Vec<u64>, before: Option<u64>) {
+    let now = [e.id for e in f.order if f.is_live(e)]
+    let next: Vec<Entry> = Vec.with_capacity(now.len())
+    for id in moved_order(now, ids, before) { if f.last.get_view(id) is .Some(l) { next.push(Entry { id, since: l.since }) } }
+    f.order = move next
+}
+
+pub fn fold_ledger(file: [u8]) -> Folded {
+    let out = Folded { live: [] }
+    let f = Fold { last: Map.new(), order: [] }
+    let start: u64 = 0
+    while start < file.len() {
+        let end = std.bytes.find_byte(file, start, file.len(), '\n')
+        if end == file.len() { break }
+        let line = file[start..end]
+        out.lines += 1
+        if put_id(line) is .Some(id) {
+            f.put(id, Span { from: start, until: end })
+            out.last_id = std.num.max(out.last_id, id)
+        } else if !f.other(line, mut out.last_id) {
+            out.damaged += 1
+        }
+        start = end + 1
+    }
+    out.sound = start
+    for e in f.order { if f.is_live(e) && f.last.get_cloned(e.id) is .Some(l) { out.live.push(l.line) } }
+    out
+}
+
+/// The lines that put nothing are short. False for one that says nothing.
+priv fn Fold.other(mut f: Fold, line: [u8], mut last_id: u64) -> bool {
+    let doc = std.json.Doc.parse_bytes(line) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if root.get("d") is .Some(gone) {
+        let .Some(ids) = read_list(gone, { x => x.as_u64() }) else { return false }
+        for id in ids { let _ = f.last.remove(id) }
+        return true
+    }
+    if whole_at(root, "n") is .Some(n) {
+        last_id = std.num.max(last_id, n)
+        return true
+    }
+    let .Some(m) = root.get("m") else { return false }
+    let .Some(ids) = read_list(m.get("ids") ?? root, { x => x.as_u64() }) else { return false }
+    f.shift(ids, whole_at(m, "before"))
+    true
+}
+
+/// The download of a line that `fold_ledger` found.
+pub fn read_item(line: [u8]) -> Option<Item> {
+    let inner = line[5..line.len() - 1]
+    let saved = std.json.decode_bytes<Saved>(inner) catch { std.json.Bad { .. } => return .None }
+    .Some(from_saved(move saved))
+}
+
+/// The same list in as few lines as it takes.
+pub fn compact_ledger(file: [u8]) -> std.bytes.Bytes {
+    let folded = fold_ledger(file)
+    let out = std.bytes.Bytes.with_capacity(file.len() / 2)
+    out.push_str("{\"n\":${folded.last_id}}\n")
+    for line in folded.live {
+        out.push_bytes(file[line.from..line.until])
+        out.push_byte('\n')
+    }
+    out
+}

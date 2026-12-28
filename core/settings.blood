@@ -1,0 +1,156 @@
+/// `settings.json`: what is in it when it is missing, old, or changed by hand.
+namespace bloodlust_core
+
+/// A saved file that is not what it should be.
+@derive(std.Eq, std.Show, Copy)
+pub struct Damaged {}
+
+/// The settings of a new installation.
+pub fn default_settings(download_dir: str) -> Settings {
+    settings_from(std.json.Doc.new().root(), download_dir)
+}
+
+pub fn read_settings(text: str, download_dir: str) -> Settings fails { Damaged } {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail Damaged {} }
+    if !doc.root().is_object() { fail Damaged {} }
+    let s = settings_from(doc.root(), download_dir)
+    // Only somebody who writes in the file by hand can have put one there.
+    s.network.proxy.password = ""
+    s
+}
+
+/// The settings in `n`, from a file or from the window, put in order. What is missing or makes no
+/// sense gets its default, so one bad line does not cost the others.
+pub fn settings_from(n: std.json.DocNode, download_dir: str) -> Settings {
+    let nothing = std.json.Doc.new()
+    let none = nothing.root()
+    let network = n.get("network") ?? none
+    Settings {
+        look: look_from(n.get("look") ?? none),
+        downloads: downloads_from(n.get("downloads") ?? none, download_dir),
+        network: Network {
+            user_agent: one_line(network, "userAgent"),
+            proxy: proxy_from(network.get("proxy") ?? none),
+            patience: count_in(network, "patience", 5, 30, 600),
+            trust_all: bool_at(network, "trustAll") ?? false,
+        },
+        browser: browser_from(n.get("browser") ?? none),
+        system: system_from(n.get("system") ?? none),
+    }
+}
+
+priv fn look_from(n: std.json.DocNode) -> Look {
+    Look {
+        theme: word_at(n, "theme", "sanguine"),
+        list: word_at(n, "list", "blades"),
+        scale: count_in(n, "scale", 75, 100, 200),
+        motion: word_at(n, "motion", "full"),
+        plain_words: bool_at(n, "plainWords") ?? false,
+        decimal_units: bool_at(n, "decimalUnits") ?? true,
+        bits: bool_at(n, "bits") ?? false,
+        sounds: bool_at(n, "sounds") ?? true,
+        detail: bool_at(n, "detail") ?? true,
+        columns: words_at(n, "columns") ?? ["name", "status", "progress", "size", "speed", "left"],
+        own_pointer: bool_at(n, "ownPointer") ?? true,
+    }
+}
+
+priv fn downloads_from(n: std.json.DocNode, download_dir: str) -> Downloads {
+    let folder = one_line(n, "folder")
+    Downloads {
+        folder: folder_in(download_dir, folder),
+        at_once: count_in(n, "atOnce", 1, 3, 50),
+        connections: count_in(n, "connections", 1, 8, 32),
+        smallest_part: std.num.clamp(whole_at(n, "smallestPart") ?? 1_048_576, SMALLEST_SPLIT, 1_073_741_824),
+        retries: count_in(n, "retries", 1, 6, 100),
+        limit: whole_at(n, "limit") ?? 0,
+        limited: bool_at(n, "limited") ?? false,
+        allocate: named(n, "allocate", [Allocate.None, .Sparse, .Full]) ?? .Sparse,
+        part_ending: bool_at(n, "partEnding") ?? true,
+        server_date: bool_at(n, "serverDate") ?? false,
+        sort_into_categories: bool_at(n, "sortIntoCategories") ?? true,
+        forget_missing: bool_at(n, "forgetMissing") ?? false,
+        after: named(n, "after", AFTERS) ?? .Nothing,
+    }
+}
+
+priv fn proxy_from(n: std.json.DocNode) -> Proxy {
+    Proxy {
+        mode: named(n, "mode", [ProxyMode.None, .System, .Manual]) ?? .System,
+        address: one_line(n, "address"),
+        user: one_line(n, "user"),
+        password: str_at(n, "password") ?? "",
+        has_password: bool_at(n, "hasPassword") ?? false,
+        except: words_at(n, "except") ?? ["localhost", "127.0.0.1", "::1"],
+    }
+}
+
+priv fn browser_from(n: std.json.DocNode) -> Browser {
+    Browser {
+        on: bool_at(n, "on") ?? true,
+        port: count_in(n, "port", 1024, 17866, 65535).to_u16(),
+        key: one_line(n, "key"),
+        quiet: bool_at(n, "quiet") ?? false,
+    }
+}
+
+priv fn system_from(n: std.json.DocNode) -> System {
+    System {
+        tray: bool_at(n, "tray") ?? true,
+        start_with_system: bool_at(n, "startWithSystem") ?? false,
+        notify_finished: bool_at(n, "notifyFinished") ?? true,
+        notify_failed: bool_at(n, "notifyFailed") ?? true,
+        watch_clipboard: bool_at(n, "watchClipboard") ?? false,
+        keep_awake: bool_at(n, "keepAwake") ?? true,
+        check_updates: bool_at(n, "checkUpdates") ?? true,
+    }
+}
+
+/// `s` with one group of it as in a new installation. The key of the browser stays: the extension
+/// would be locked out otherwise.
+pub fn reset_part(s: Settings, part: SettingsPart, download_dir: str) -> Settings {
+    let new = default_settings(download_dir)
+    let old = s.clone()
+    match part {
+        .Look => Settings { look: new.look, ..old }
+        .Downloads => Settings { downloads: new.downloads, ..old }
+        .Network => Settings { network: new.network, ..old }
+        .Browser => {
+            let key = s.browser.key.clone()
+            Settings { browser: Browser { key, ..new.browser }, ..old }
+        }
+        .System => Settings { system: new.system, ..old }
+    }
+}
+
+/// A text without line ends and controls, which would break out of a header.
+priv fn one_line(n: std.json.DocNode, key: str) -> str { plain_line(str_at(n, key) ?? "") }
+
+/// `text` on one line, without spaces around it.
+pub fn plain_line(text: str) -> str {
+    let out = ""
+    for c in text.trim().chars() { if c >= ' ' && c != 127 { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+priv fn word_at(n: std.json.DocNode, key: str, usual: str) -> str {
+    let word = one_line(n, key)
+    if word.is_empty() { usual.clone() } else { word }
+}
+
+/// The texts at `key` that say something.
+priv fn words_at(n: std.json.DocNode, key: str) -> Option<Vec<str>> {
+    let all = read_list(n.get(key)?, { x => x.as_str() })?
+    .Some([plain_line(w) for w in all if !plain_line(w).is_empty()])
+}
+
+/// The number at `key`, or the nearest end when it is out of range.
+priv fn count_in(n: std.json.DocNode, key: str, low: u32, usual: u32, high: u32) -> u32 {
+    let found = whole_at(n, key) ?? usual.to_u64()
+    std.num.clamp(found, low.to_u64(), high.to_u64()).to_u32()
+}
+
+/// Saved files are laid out for people to read.
+pub fn pretty_json(text: str) -> str {
+    std.json.format_pretty(text) catch { std.json.Bad { .. } => text.clone() }
+}

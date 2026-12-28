@@ -1,0 +1,109 @@
+namespace bloodlust_core
+
+/// The lines both sides are held to. `crates/bloodlust-link/tests/wire.rs` reads the same files.
+priv fn fixture(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/$name")?.trim().split("\n")
+}
+
+/// The derived text puts a payload without a name under `"0"`. The lines have it bare.
+priv fn bare(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return "" }
+    push_bare(doc.root(), mut out)
+    out.to_str() ?? ""
+}
+
+priv fn push_bare(n: std.json.DocNode, mut out: std.bytes.Bytes) {
+    if n.is_array() {
+        out.push_byte('[')
+        for i in 0..n.len() {
+            if i > 0 { out.push_byte(',') }
+            if n.at(i) is .Some(x) { push_bare(x, mut out) }
+        }
+        out.push_byte(']')
+        return
+    }
+    if !n.is_object() { return out.push_bytes(n.raw_bytes()) }
+    if n.len() == 1 && n.get("0") is .Some(only) { return push_bare(only, mut out) }
+    out.push_byte('{')
+    let it = n.fields()
+    let first = true
+    while it.next(n) is .Some(f) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str(std.json.encode(f.key_str()))
+        out.push_byte(':')
+        push_bare(f.value, mut out)
+    }
+    out.push_byte('}')
+}
+
+/// The word that a line starts with: `"quit"` or `{"pause":{..}}`.
+priv fn line_name(line: str) -> str { line.split("\"")[1].clone() }
+
+test "every message is read as what it says" {
+    provide { std.sys.Host } {
+        let names = Set.new<str>()
+        for line in fixture("messages.jsonl")? {
+            let read = read_msg(line)
+            assert read is .Some(m) && bare(std.json.encode(m)) == line
+            names.insert(line_name(line))
+        }
+        // One of each: adding a message without a line here is a mistake.
+        assert names.len() == 37
+    }
+}
+
+/// Reads a line of the core back, for the tests that listen to it.
+fn read_event(line: str) -> Event fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(line)?
+    let name = line_name(line)
+    let text = std.text.from_utf8_lossy((doc.root().get(name) ?? doc.root()).raw_bytes())
+    match name {
+        "order" => .Order(std.json.decode<Vec<u64>>(text)?)
+        "draft" => .Draft(std.json.decode<Option<Draft>>(text)?)
+        "queues" => .Queues(std.json.decode<Vec<Queue>>(text)?)
+        "categories" => .Categories(std.json.decode<Vec<Category>>(text)?)
+        "sites" => .Sites(std.json.decode<Vec<Site>>(text)?)
+        "omen" => .Omen(std.json.decode<Omen>(text)?)
+        "countdown" => .Countdown(std.json.decode<Option<Countdown>>(text)?)
+        "vein" => .Vein(std.json.decode<VeinOrder>(text)?)
+        _ => std.json.decode<Event>(line)?
+    }
+}
+
+test "every event is written as the window reads it" {
+    provide { std.sys.Host } {
+        let names = Set.new<str>()
+        for line in fixture("events.jsonl")? {
+            let out = std.bytes.Bytes.new()
+            write_event(read_event(line)?, mut out)
+            assert out.to_str()? == "$line\n"
+            names.insert(line_name(line))
+        }
+        assert names.len() == 16
+    }
+}
+
+test "an unknown or damaged message is refused, never taken for another one" {
+    for line in ["", "null", "{}", "\"stop\"", "\"pause\"", "{\"pause\":{}}", "{\"pause\":{\"ids\":[-1]}}",
+        "{\"pause\":{\"ids\":[1]},\"quit\":{}}", "\"quit\" \"quit\"", "{\"quit\":{}}", "{\"editDraft\":\"text\"}",
+        "{\"editDraft\":{\"lookAgain\":true}}", "{\"editDownload\":{\"id\":1,\"change\":\"name\"}}", "{\"editDraft\":{\"connections\":4294967296}}",
+        "{\"acceptDraft\":{\"start\":\"Now\"}}", "{\"hello\":{\"appVersion\":\"1.0.0\"}}", "{\"host\":{\"id\":1,\"reply\":\"text\"}}",
+        "{\"host\":{\"id\":1.5,\"reply\":\"done\"}}", "{\"vein\":\"closed\"}", "{\"vein\":{\"moved\":[{\"flow\":1}]}}",
+        "{\"vein\":{\"ended\":{\"flow\":1,\"lane\":1,\"at\":0,\"end\":\"cut\"}}}"] {
+        assert read_msg(line) is .None
+    }
+}
+
+test "a message with an extra field is still read" {
+    assert read_msg("{\"resume\":{\"ids\":[7],\"why\":[1]}}") == .Some(Msg.Resume([7]))
+}
+
+test "a cut line is never a message" {
+    provide { std.sys.Host } {
+        for line in fixture("messages.jsonl")? {
+            for end in 1..line.len() { if line.is_char_boundary(end) { assert read_msg(line[0..end]) is .None } }
+        }
+    }
+}

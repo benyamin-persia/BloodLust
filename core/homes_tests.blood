@@ -1,0 +1,215 @@
+/// The secrets of a download go to nobody but the host that they were given for.
+namespace bloodlust_core
+
+/// The scheme and the host, as simply as it goes.
+priv fn front_of(url: str) -> str { url[0..std.text.find_byte_in(url, 8, url.len(), '/')].clone() }
+
+/// A secret that begins with `only` names the address that it is for, and nobody else may see it.
+pub fn World.must_be_for(mut w: World, r: Request) {
+    let secrets = [h.value.clone() for h in r.headers]
+    secrets.push(r.user.clone())
+    for s in secrets {
+        if !s.starts_with("only ") { continue }
+        let given = front_of(s[5..])
+        if front_of(r.url) != given && std.text.replace(front_of(r.url), "https:", "http:") != given { w.blame("${r.url} hears what is $s") }
+    }
+}
+
+/// Goes on to the end, and answers whatever was asked of a server on the way, each once.
+priv fn World.asked_until_rest(mut w: World) -> Vec<Request> {
+    let out: Vec<Request> = []
+    for _ in 0..4_000 {
+        for (_, call) in w.calls {
+            if call is .Look { request } | .Text { request, .. } | .Bytes { request, .. } && !out.contains(request) { out.push(request.clone()) }
+        }
+        for o in w.orders { if o is .Draw { request, .. } && !out.contains(request) { out.push(request.clone()) } }
+        if !w.step() { break }
+    }
+    out
+}
+
+/// A link with a cookie and a key for its own host, as an extension sends it.
+pub fn with_cookie(url: str) -> Offer {
+    let headers: Vec<Header> = [Header { name: "Cookie", value: "only $url" }, Header { name: "X-Api-Key", value: "only $url" }, Header { name: "Accept-Language", value: "ro" }]
+    Offer { via: .Browser, text: "", links: [Link { url: url.clone(), name: "", page: "https://a.org/page?t=1", headers }], ..one_link("") }
+}
+
+@derive(std.Json)
+priv struct HomeCase {
+    given: str
+    to: str
+    header: str
+    goes: bool
+}
+
+test "a header goes along or stays, as the window has it for redirects" {
+    provide { std.sys.Host } {
+        let (yes, no) = (0u64, 0u64)
+        for line in std.sys.Fs.read_text("fixtures/homes.jsonl")?.trim().split("\n") {
+            let c = std.json.decode<HomeCase>(line)?
+            assert goes_along(c.header, c.given, c.to) == c.goes
+            if c.goes { yes += 1 } else { no += 1 }
+        }
+        assert yes > 5 && no > 5
+    }
+}
+
+priv const LIST_AT: str = "https://a.org/s.m3u8"
+
+/// A stream at `a.org`. Its qualities, pieces and keys are where `lists`, `pieces` and `keys` say.
+priv fn World.with_far_stream(seed: u64, lists: str, pieces: str, keys: str) -> World {
+    let w = World.new(seed)
+    let media = "application/x-mpegurl"
+    w.web.insert(LIST_AT.clone(), Served { size: 0, media: media.clone(), body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9\n$lists/q.m3u8\n" })
+    let list = "#EXTM3U\n#EXTINF:4,\n$pieces/p0.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"$keys/key\"\n#EXTINF:4,\n$pieces/p1.ts\n#EXT-X-ENDLIST\n"
+    w.web.insert("$lists/q.m3u8", Served { size: 0, media, body: list })
+    for i in 0..2u64 { w.web.insert("$pieces/p$i.ts", Served { size: 200_000 }) }
+    w.web.insert("$keys/key", Served { size: 16 })
+    w.open()
+    w
+}
+
+test "the list, the pieces and the keys of a stream at other hosts hear no secret" {
+    for seed in 0..10u64 {
+        let w = World.with_far_stream(seed, "https://b.org", "https://c.org", "https://d.org")
+        w.send(.Offer { value: Offer { start: .Later, ..with_cookie(LIST_AT) } })
+        w.send(.EditDownload { id: 1, change: .Login { user: "only $LIST_AT", password: "word" } })
+        w.send(.Resume { ids: [1] })
+        let asked = w.asked_until_rest()
+        assert w.wrong == "" && w.shown(1).status is .Finished
+        assert [r.url.clone() for r in asked if r.user != "" && r.password != "" && r.headers.len() == 3].all({ u => u == LIST_AT })
+        assert asked.any({ r => r.url == LIST_AT && r.password == "word" && r.headers.len() == 3 })
+        for far in ["https://b.org/q.m3u8", "https://c.org/p0.ts", "https://c.org/p1.ts", "https://d.org/key"] {
+            let there = [r.clone() for r in asked if r.url == far]
+            assert there.len() > 0 && there.all({ r => r.password == "" && r.headers == [Header { name: "Accept-Language", value: "ro" }] })
+        }
+    }
+}
+
+test "what was given for https is not said in the open, and a rule for the site does not change that" {
+    let w = World.with_far_stream(1, "https://a.org", "http://a.org", "https://a.org")
+    w.send(.SaveSite { value: Site { id: 0, host: "a.org", connections: 0, limit: 0, user_agent: "Me", user: "me", password: "word", has_password: true } })
+    w.send(.Offer { value: with_cookie(LIST_AT) })
+    let asked = w.asked_until_rest()
+    assert w.wrong == "" && w.shown(1).status is .Finished
+    assert asked.any({ r => r.url == "http://a.org/p0.ts" })
+    for r in asked {
+        assert r.user_agent == "Me"
+        if r.url.starts_with("http:") { assert r.user == "" && r.password == "" && r.headers.len() == 1 } else { assert r.password == "word" && r.headers.len() == 3 }
+    }
+}
+
+test "a host with a rule of its own gets the login of that rule, also after a new start" {
+    let w = World.with_far_stream(1, "https://b.org", "https://c.org", "https://d.org")
+    for host in ["b.org", "c.org", "d.org"] {
+        w.send(.SaveSite { value: Site { id: 0, host: host.clone(), connections: 0, limit: 0, user_agent: "", user: "at $host", password: "word of $host", has_password: true } })
+    }
+    w.send(.Offer { value: with_cookie(LIST_AT) })
+    for round in 0..2 {
+        let asked = w.asked_until_rest()
+        assert w.wrong == "" && w.shown(1).status is .Finished
+        for host in ["b.org", "c.org", "d.org"] {
+            let there = [r.clone() for r in asked if r.url.starts_with("https://$host/")]
+            assert there.len() > 0 && there.all({ r => r.user == "at $host" && r.password == "word of $host" })
+        }
+        if round == 1 { break }
+        // Now the passwords are in the keyring only.
+        w.quit()
+        w.open()
+        w.send(.Restart { ids: [1] })
+    }
+}
+
+test "a stream that fails for a login at another host says which one" {
+    for (status, where_) in [(401u16, "https://b.org/q.m3u8"), (403, "https://c.org/p0.ts"), (401, "https://c.org/p1.ts"), (401, "https://d.org/key"), (403, "https://d.org/key")] {
+        let w = World.with_far_stream(1, "https://b.org", "https://c.org", "https://d.org")
+        let _ = w.web.modify(where_) { mut s => s.refuses = status }
+        w.send(.Offer { value: with_cookie(LIST_AT) })
+        w.rest()
+        let host = where_[8..13].clone()
+        assert w.shown(1).status is .Failed && w.shown(1).fault is .Some(f) && f.kind is .Login && f.title == "$host wants a login" && f.hint.contains("Sites")
+    }
+    // One at the host of the link does not, and neither does one that had no secret to keep back.
+    for (status, offer, where_, title) in [(401u16, with_cookie(LIST_AT), LIST_AT, "The server wants a login"), (403, one_link(LIST_AT), "https://c.org/p0.ts", "The server refuses to send it")] {
+        let w = World.with_far_stream(1, "https://b.org", "https://c.org", "https://d.org")
+        let _ = w.web.modify(where_) { mut s => s.refuses = status }
+        w.send(.Offer { value: offer.clone() })
+        w.rest()
+        assert w.shown(1).fault is .Some(f) && f.title == title
+    }
+}
+
+test "a piece whose address has run out is no matter of a login" {
+    for seed in 0..10u64 {
+        let w = World.with_far_stream(seed, "https://b.org", "https://c.org", "https://d.org")
+        let s = w.window.settings[0].clone()
+        s.downloads.connections = 1
+        w.send(.SetSettings { value: s })
+        // One after the other, so the first is here when the second is asked for.
+        let _ = w.web.modify("https://c.org/p1.ts") { mut s => s.refuses = 403 }
+        w.send(.Offer { value: with_cookie(LIST_AT) })
+        w.rest()
+        assert w.wrong == "" && w.shown(1).fault is .Some(f) && f.title == "The link no longer works"
+    }
+}
+
+test "a host that does not take the login of its rule says so" {
+    let w = World.with_far_stream(1, "https://b.org", "https://c.org", "https://d.org")
+    w.send(.SaveSite { value: Site { id: 0, host: "c.org", connections: 0, limit: 0, user_agent: "", user: "me", password: "wrong", has_password: true } })
+    let _ = w.web.modify("https://c.org/p0.ts") { mut s => s.refuses = 401 }
+    w.send(.Offer { value: with_cookie(LIST_AT) })
+    w.rest()
+    assert w.wrong == "" && w.shown(1).fault is .Some(f) && f.kind is .Login && f.title == "c.org does not take the login" && f.hint.contains("Sites")
+}
+
+test "a new address at another host leaves the secrets of the old one behind, and one at the same host keeps them" {
+    for (url, keeps) in [("https://a.org/y.bin", true), ("https://b.org/y.bin", false), ("http://a.org/y.bin", false)] {
+        let w = World.with(1, Served { size: 900_000 })
+        w.web.insert(url.clone(), Served { size: 900_000 })
+        w.send(.Offer { value: Offer { start: .Later, ..with_cookie(X) } })
+        w.send(.EditDownload { id: 1, change: .Login { user: "only $X", password: "word" } })
+        w.rest()
+        w.send(.EditDownload { id: 1, change: .Url(url.clone()) })
+        w.send(.Resume { ids: [1] })
+        let asked = w.asked_until_rest()
+        assert w.wrong == "" && w.shown(1).status is .Finished && asked.len() > 0
+        assert asked.all({ r => r.url == url && (r.password == "word") == keeps && r.headers.len() == (if keeps { 3u64 } else { 1 }) })
+        // It is forgotten, and does not only stay unsaid.
+        assert (w.shown(1).user != "") == keeps && w.shown(1).headers.len() == asked[0].headers.len() && w.secrets.contains("download/1") == keeps
+        assert w.window.notices.any({ n => n.message == "Its login stays behind." }) == !keeps
+    }
+}
+
+test "a login in the dialog is for the links that a person has seen with it" {
+    let w = World.with(1, Served { size: 900_000 })
+    w.web.insert("https://b.org/x.bin", Served { size: 900_000 })
+    let _ = w.web.modify(X) { mut s => s.refuses = 401 }
+    w.send(.Offer { value: Offer { quiet: false, ..one_link(X) } })
+    w.rest()
+    w.send(.EditDraft(.Login { user: "only $X", password: "word" }))
+    let _ = w.web.modify(X) { mut s => s.refuses = 0 }
+    // Another one comes from outside, and has its server asked at once.
+    w.send(.Offer { value: Offer { quiet: false, ..one_link("https://b.org/x.bin") } })
+    let asked = w.asked_until_rest()
+    assert w.wrong == "" && asked.any({ r => r.url == X && r.password == "word" }) && asked.any({ r => r.url == "https://b.org/x.bin" && r.password == "" })
+    w.send(.EditDraft(.Login { user: "me", password: "all" }))
+    w.send(.AcceptDraft { start: .Now })
+    let after = [r.clone() for r in w.asked_until_rest() if r.password == "all"]
+    assert after.any({ r => r.url == X }) && after.any({ r => r.url == "https://b.org/x.bin" })
+}
+
+test "a link that is given to a download brings its own secrets" {
+    let w = World.with(1, Served { size: 900_000 })
+    w.web.insert("https://b.org/x.bin", Served { size: 900_000 })
+    w.send(.Offer { value: Offer { start: .Later, ..with_cookie(X) } })
+    w.rest()
+    w.send(.Offer { value: Offer { quiet: false, ..with_cookie("https://b.org/x.bin") } })
+    w.rest()
+    w.send(.EditDraft(.Login { user: "only https://b.org/x.bin", password: "word" }))
+    w.send(.EditDraft(.Duplicates(.Refresh)))
+    w.send(.AcceptDraft { start: .Now })
+    let asked = w.asked_until_rest()
+    assert w.wrong == "" && w.window.order == [1] && w.shown(1).status is .Finished
+    assert asked.any({ r => r.url == "https://b.org/x.bin" })
+    for r in asked { if r.url == "https://b.org/x.bin" { assert r.password == "word" && r.headers.len() == 3 } }
+}

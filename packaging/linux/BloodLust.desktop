@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=BloodLust
+GenericName=Download Manager
+Comment=Download files fast, and go on where they stopped
+Exec=bloodlust %U
+Icon=io.github.yappologistic.BloodLust
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=download;downloader;manager;queue;resume;
+MimeType=x-scheme-handler/bloodlust;
+StartupNotify=true
+StartupWMClass=io.github.yappologistic.BloodLust
+Actions=pause;resume;
+
+[Desktop Action pause]
+Name=Pause all
+Exec=bloodlust --pause-all
+
+[Desktop Action resume]
+Name=Resume all
+Exec=bloodlust --resume-all

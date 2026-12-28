@@ -1,0 +1,183 @@
+namespace bloodlust_core
+
+/// A download with everything that a new one has.
+fn test_item(id: u64) -> Item {
+    Item {
+        view: Download {
+            id, kind: .File, name: "file $id.zip", folder: "/in", url: "https://example.org/$id.zip", page: "",
+            status: .Waiting, fault: .None, retry_at: 0, size: .None, done: 0, resumable: .None, queue: .None,
+            category: .None, connections: 0, limit: 0, user: "", headers: [], added: 1000, finished: 0, ran: 0,
+            missing: false, checksum: .None,
+        }
+    }
+}
+
+priv fn any_item(id: u64, mut t: std.Tape) -> Item {
+    let v = test_item(id).view
+    let statuses: [Status; 5] = [.Resting, .Waiting, .Paused, .Finished, .Failed]
+    v.status = statuses[t.pick(5)]
+    if v.status is .Failed { v.fault = .Some(Fault { kind: .Link, title: t.utf8(9), hint: "b", detail: "\n\"" }) }
+    v.name = t.utf8(20)
+    if t.bool() { v.kind = .Stream }
+    if t.bool() { v.size = .Some(t.pick(1_000_000)) }
+    if t.bool() { v.resumable = .Some(t.bool()) }
+    if t.bool() { v.queue = .Some(t.pick(9)) }
+    if t.bool() { v.category = .Some(t.pick(9)) }
+    if t.bool() { v.headers = [Header { name: "Cookie", value: t.utf8(12) }] }
+    if t.bool() { v.checksum = .Some(Checksum { algorithm: .Md5, expected: "ab", found: "", read: .None }) }
+    v.connections = t.pick(3).to_u32()
+    v.limit = t.pick(3)
+    v.ran = t.pick(3)
+    v.finished = t.pick(3).to_i64()
+    v.user = t.utf8(3)
+    v.page = t.utf8(3)
+    let item = Item {
+        view: v, same_as: t.utf8(5), elsewhere: t.bool(), part: t.utf8(3), placed: t.bool(), modified: t.pick(3).to_i64(), spans: if t.bool() { [Span { from: 0, until: 5 }, Span { from: 9, until: 12 }] } else { [] },
+        stream: if t.bool() { .Some(Joined { list: "l", label: "720p", pieces: 1, length: 2, whole: 3 }) } else { .None },
+        named: t.bool(), given: t.bool(), over: if t.bool() { .Some(Sight { length: t.pick(9), modified: t.pick(9).to_i64(), number: 5 }) } else { .None }, part_number: t.pick(3), page_ok: t.bool(), has_password: t.bool(),
+    }
+    item.view.done = if item.view.status is .Finished { item.view.size ?? 0 } else { there_of(item.spans, item.stream) }
+    item
+}
+
+priv fn items_of(file: [u8]) -> Vec<Item> {
+    [read_item(file[l.from..l.until]) ?? test_item(0) for l in fold_ledger(file).live]
+}
+
+/// Changes a list at random, and writes the same into a file. Answers each list that was true, with
+/// the length that the file had then.
+priv struct Story {
+    file: std.bytes.Bytes
+    truths: Vec<(u64, Vec<Item>)>
+    last_id: u64
+}
+
+priv fn any_story(steps: u64, mut t: std.Tape) -> Story {
+    let s = Story { file: std.bytes.Bytes.new(), truths: [(0, [])], last_id: 0 }
+    let list: Vec<Item> = []
+    let gone: Vec<Item> = []
+    for _ in 0..steps {
+        let some = [i.view.id for i in list if t.pick(3) == 0]
+        match t.pick(6) {
+            0 | 1 | 2 => {
+                s.last_id += 1
+                list.push(any_item(s.last_id, mut t))
+                put_line(list[list.len() - 1], mut s.file)
+            }
+            3 => if list.len() > 0 {
+                let at = t.pick(list.len())
+                list[at] = any_item(list[at].view.id, mut t)
+                put_line(list[at], mut s.file)
+            }
+            4 => {
+                gone = [i.clone() for i in list if some.contains(i.view.id)]
+                list.retain { i => !some.contains(i.view.id) }
+                gone_line(some, mut s.file)
+            }
+            _ => if gone.len() > 0 && t.bool() {
+                for i in gone {
+                    put_line(i, mut s.file)
+                    list.push(i.clone())
+                    // Each line is true by itself: one of two may be back when the power goes.
+                    s.truths.push((s.file.len(), list.clone()))
+                }
+                gone = []
+            } else {
+                let before: Option<u64> = if t.bool() { .Some(t.pick(s.last_id + 1)) } else { .None }
+                let order = moved_order([i.view.id for i in list], some, before)
+                let next: Vec<Item> = []
+                for id in order { for i in list { if i.view.id == id { next.push(i.clone()) } } }
+                list = move next
+                move_line(some, before, mut s.file)
+            }
+        }
+        s.truths.push((s.file.len(), list.clone()))
+    }
+    s
+}
+
+test "the file folds to the list, and compact says the same in less" {
+    let long: u64 = 0
+    for seed in 0..400u64 {
+        let t = std.tape.fresh(seed)
+        let s = any_story(t.pick(25), mut t)
+        let list = s.truths[s.truths.len() - 1].1.clone()
+        if list.len() > 5 { long += 1 }
+        assert items_of(s.file) == list
+        let folded = fold_ledger(s.file)
+        assert folded.damaged == 0 && folded.sound == s.file.len() && folded.last_id == s.last_id
+        let small = compact_ledger(s.file)
+        assert items_of(small) == list && fold_ledger(small).last_id == s.last_id
+        assert fold_ledger(small).lines == list.len() + 1
+        assert compact_ledger(small).view_of() == small.view_of()
+    }
+    // The cases reach what they are for.
+    assert long > 50
+}
+
+test "a file that was cut off anywhere is a list that was true" {
+    provide { std.sys.Host } {
+        // Every place of every story. `BLOODLUST_STORIES=0:5000` takes more of them.
+        let (from, count) = given_pair("BLOODLUST_STORIES", 0, 60)
+        let stories = Set.new<str>()
+        for seed in from..from + count {
+            let t = std.tape.fresh(seed)
+            let s = any_story(8, mut t)
+            let _ = stories.insert(s.file.to_str() ?? "")
+            let at: u64 = 0
+            for end in 0..s.file.len() + 1 {
+                while at + 1 < s.truths.len() && s.truths[at + 1].0 <= end { at += 1 }
+                let part = s.file.view_of()[0..end]
+                assert items_of(part) == s.truths[at].1
+                assert fold_ledger(part).sound == s.truths[at].0
+            }
+        }
+        // The cases differ.
+        assert stories.len() > count / 2
+    }
+}
+
+test "what cannot be read costs itself alone" {
+    let out = std.bytes.Bytes.new()
+    put_line(test_item(1), mut out)
+    out.push_str("{\"p\":{\"id\":\nnonsense\n\n{\"m\":[1]}\n{\"d\":7}\n")
+    put_line(test_item(2), mut out)
+    let f = fold_ledger(out)
+    assert f.damaged == 5 && f.live.len() == 2 && f.lines == 7
+    assert read_item(b"{\"p\":{\"id\":3}}") is .None
+}
+
+test "what ran waits after a crash, and a trouble that has passed is forgotten" {
+    for (was, is_now) in [(Status.Running, Status.Waiting), (.Preparing, .Waiting), (.Retrying, .Waiting), (.Finishing, .Waiting),
+        (.Waiting, .Waiting), (.Resting, .Resting), (.Paused, .Paused), (.Finished, .Finished), (.Failed, .Failed)] {
+        assert status_at_rest(was) == is_now
+    }
+    let item = test_item(1)
+    item.view.status = .Retrying
+    item.view.fault = .Some(Fault { kind: .Network, title: "a", hint: "b", detail: "" })
+    let out = std.bytes.Bytes.new()
+    put_line(item, mut out)
+    assert items_of(out)[0].view.fault is .None
+}
+
+test "moving keeps everything and the order of the rest" {
+    let in_front: u64 = 0
+    for seed in 0..5_000u64 {
+        let t = std.tape.fresh(seed)
+        let order: Vec<u64> = [i * 3 % 11 for i in 0..11]
+        let ids = [t.pick(14) for _ in 0..t.pick(6)]
+        let before: Option<u64> = if t.bool() { .Some(t.pick(14)) } else { .None }
+        let out = moved_order(order, ids, before)
+        let sorted = out.clone()
+        sorted.sort()
+        assert sorted == [i for i in 0..11]
+        assert [i for i in out if !ids.contains(i)] == [i for i in order if !ids.contains(i)]
+        if before is .Some(b) && !ids.contains(b) && ids.any({ i => i < 11 }) && ids.contains(out[0]) == false && order.contains(b) {
+            in_front += 1
+            let at = out.index_of(b) ?? 0
+            assert at > 0 && ids.contains(out[at - 1])
+        }
+    }
+    // The cases reach what they are for.
+    assert in_front > 200
+}

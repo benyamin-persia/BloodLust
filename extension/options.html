@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width">
+		<title>BloodLust in this browser</title>
+		<link rel="icon" href="icons/drop.svg">
+		<link rel="stylesheet" href="look.css">
+		<link rel="stylesheet" href="options.css">
+		<script type="module" src="options.js"></script>
+	</head>
+	<body>
+		<header>
+			<img class="drop" src="icons/drop.svg" alt="">
+			<img class="title" src="icons/title.svg" alt="BloodLust">
+		</header>
+		<p>Changes are kept as you make them.</p>
+
+		<section id="access" class="slab" hidden>
+			<p>The browser has not let BloodLust see any sites yet. Without that it cannot take downloads over.</p>
+			<button class="main">Allow it</button>
+		</section>
+
+		<section>
+			<h2>Pair with BloodLust</h2>
+			<ol>
+				<li>Open BloodLust on this computer.</li>
+				<li>In its settings, turn on “Browser” and copy the key.</li>
+				<li>Paste the key here.</li>
+			</ol>
+			<form class="pair">
+				<input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Key" aria-label="Key">
+				<input id="port" type="number" min="1024" max="65535" aria-label="Port">
+				<button class="main">Pair</button>
+			</form>
+			<p id="state" role="status"></p>
+		</section>
+
+		<section>
+			<h2>What BloodLust takes</h2>
+			<div class="field">
+				<label for="takes">Take downloads over</label>
+				<input type="checkbox" id="takes">
+			</div>
+			<div class="field">
+				<label for="smallest">Smallest size in MB</label>
+				<input type="number" id="smallest" min="0" step="any">
+				<small>Smaller files stay with the browser.</small>
+			</div>
+			<div class="field">
+				<label for="endings">Only these endings</label>
+				<textarea id="endings" spellcheck="false" placeholder="zip, iso, mkv"></textarea>
+				<small>Empty means every kind of file.</small>
+			</div>
+			<div class="field">
+				<label for="spared">Sites to leave alone</label>
+				<textarea id="spared" spellcheck="false" placeholder="example.org"></textarea>
+				<small>Downloads from these sites, and from sites below them, stay with the browser.</small>
+			</div>
+			<div class="field">
+				<label for="hold">Key to hold</label>
+				<select id="hold">
+					<option value="altKey">Alt</option>
+					<option value="ctrlKey">Ctrl</option>
+					<option value="shiftKey">Shift</option>
+					<option value="">None</option>
+				</select>
+				<small>Hold it while you click a link, and the browser downloads it itself.</small>
+			</div>
+		</section>
+	</body>
+</html>

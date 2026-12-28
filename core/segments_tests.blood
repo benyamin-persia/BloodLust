@@ -1,0 +1,252 @@
+/// A small world with the real map and the real planner in it: a file of a few blocks, veins that
+/// write them, and orders and reports that are on their way. Every order in which things can happen
+/// is tried.
+namespace bloodlust_core
+
+/// One lane of the veins, with what the core was last told.
+@derive(std.Eq, std.Hash, Copy)
+priv struct Vein {
+    lane: u64
+    at: u64
+    until: u64
+    told: u64
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum Said {
+    Began { lane: u64 }
+    Moved { lane: u64, at: u64 }
+    Kept { lane: u64, at: u64 }
+    Trimmed { lane: u64, until: u64 }
+    Ended { lane: u64, at: u64, full: bool }
+}
+
+@derive(std.Eq, std.Hash)
+priv struct Fetch {
+    plan: Plan
+    last_lane: u64
+    veins: Vec<Vein>
+    orders: Vec<LaneOrder>
+    said: Vec<Said>
+    /// How often each block was written, and whether that is safe.
+    written: Vec<u8>
+    safe: Vec<bool>
+    /// Lanes that ended since the last `Kept`.
+    gone: Vec<Vein>
+    faults: u8
+    syncs: u8
+    rescues: u8
+}
+
+@derive(std.Eq, std.Hash, Copy)
+priv enum Turn {
+    /// The veins take the next order. With `ahead` the lane has claimed one more block already.
+    Obey { ahead: bool }
+    Write { vein: u64 }
+    Tell { vein: u64 }
+    Finish { vein: u64 }
+    Fail { vein: u64 }
+    Sync
+    Hear
+    /// The first lane of two turns out to crawl.
+    Rescue
+}
+
+@derive(Copy)
+priv struct Veins {
+    blocks: u64
+    lanes: u64
+    faults: u8
+    syncs: u8
+    rescues: u8
+    /// Nobody knows the size.
+    open: bool = false
+    /// A mistake to plant, to see that it is found.
+    bug: u8 = 0
+}
+
+priv fn Veins.plan_next(m: Veins, mut w: Fetch, rescue: bool) {
+    let paces: Vec<Pace> = if rescue { [Pace { lane: s.lane, speed: if s.from == 0 { 1.0 } else { 100.0 } } for s in w.plan.segments if s.lane != 0] } else { [] }
+    if rescue { paces.push(Pace { lane: 0, speed: 100.0 }) }
+    let rules = Rules { lanes: if w.last_lane == 0 { 1 } else { m.lanes }, smallest: GRID, rescue }
+    for o in w.plan.next_orders(rules, paces, mut w.last_lane) { w.orders.push(o) }
+}
+
+priv fn Veins.end_of(m: Veins, v: Vein) -> u64 { std.num.min(v.until, m.blocks * GRID) }
+
+impl verify.Model<Fetch, Turn> for Veins {
+    fn init(m: Self, mut out: Vec<Fetch>) {
+        let w = Fetch {
+            plan: plan_of(if m.open { .None } else { .Some(m.blocks * GRID) }, []), last_lane: 0, veins: [], orders: [], said: [],
+            written: Vec.filled(m.blocks, 0u8), safe: Vec.filled(m.blocks, false), gone: [], faults: m.faults, syncs: m.syncs, rescues: m.rescues,
+        }
+        m.plan_next(mut w, false)
+        out.push(move w)
+    }
+
+    fn actions(m: Self, w: Fetch, mut out: Vec<Turn>) {
+        if w.orders.len() > 0 {
+            out.push(.Obey { ahead: false })
+            if w.orders[0] is .Trim { .. } { out.push(.Obey { ahead: true }) }
+        }
+        for i in 0..w.veins.len() {
+            let v = w.veins[i]
+            if v.at < m.end_of(v) { out.push(.Write { vein: i }) } else { out.push(.Finish { vein: i }) }
+            if v.told < v.at { out.push(.Tell { vein: i }) }
+            if w.faults > 0 { out.push(.Fail { vein: i }) }
+        }
+        if w.syncs > 0 { out.push(.Sync) }
+        if w.said.len() > 0 { out.push(.Hear) }
+        if w.rescues > 0 && w.veins.len() == 1 && w.said.is_empty() && w.orders.is_empty() { out.push(.Rescue) }
+    }
+
+    fn step(m: Self, old: Fetch, turn: Turn) -> Option<Fetch> {
+        let w = old.clone()
+        match turn {
+            .Obey { ahead } => {
+                match w.orders.remove(0) catch { NotFound => return .None } {
+                    .Draw { lane, from, until } => {
+                        w.veins.push(Vein { lane, at: from, until: until ?? NO_END, told: from })
+                        w.said.push(.Began { lane })
+                    }
+                    .Trim { lane, until } => {
+                        if w.veins.find_index({ v => v.lane == lane }) is .Some(i) {
+                            let claimed = if ahead { std.num.min(w.veins[i].at + GRID, w.veins[i].until) } else { w.veins[i].at }
+                            let end = std.num.min(std.num.max(until, claimed), w.veins[i].until)
+                            w.veins[i].until = end
+                            w.said.push(.Trimmed { lane, until: if m.bug == 1 { until } else { end } })
+                        } else if ahead { return .None }
+                    }
+                    .Halt { lane } => if w.veins.find_index({ v => v.lane == lane }) is .Some(i) { end_vein(mut w, i, false) }
+                }
+            }
+            .Write { vein } => {
+                let block = w.veins[vein].at / GRID
+                w.written[block] += 1
+                w.veins[vein].at += GRID
+            }
+            .Tell { vein } => {
+                w.veins[vein].told = w.veins[vein].at
+                w.said.push(.Moved { lane: w.veins[vein].lane, at: w.veins[vein].at })
+            }
+            .Finish { vein } => end_vein(mut w, vein, true)
+            .Fail { vein } => {
+                w.faults -= 1
+                end_vein(mut w, vein, false)
+            }
+            .Sync => {
+                w.syncs -= 1
+                for i in 0..w.safe.len() { w.safe[i] = w.written[i] > 0 }
+                for v in w.gone { w.said.push(.Kept { lane: v.lane, at: v.at }) }
+                for v in w.veins { w.said.push(.Kept { lane: v.lane, at: v.at }) }
+                w.gone = []
+            }
+            .Hear => {
+                match w.said.remove(0) catch { NotFound => return .None } {
+                    .Began { lane } => w.plan.began(lane)
+                    .Moved { lane, at } => {
+                        let _ = w.plan.moved(lane, at)
+                        // Taking what is written for what is safe.
+                        if m.bug == 2 { let _ = w.plan.kept(lane, at) }
+                    }
+                    .Kept { lane, at } => { let _ = w.plan.kept(lane, at) }
+                    .Trimmed { lane, until } => w.plan.trimmed(lane, until)
+                    .Ended { lane, at, full } => { let _ = w.plan.ended(lane, at, full) }
+                }
+                m.plan_next(mut w, false)
+            }
+            .Rescue => {
+                w.rescues -= 1
+                m.plan_next(mut w, true)
+            }
+        }
+        .Some(w)
+    }
+
+    fn check(m: Self, w: Fetch, mut out: Vec<verify.FailureId>) {
+        let end: u64 = 0
+        for s in w.plan.segments {
+            if s.from != end || s.kept < s.from || s.at < s.kept || s.until < s.at { wrong(mut out, "the segments do not cover the file") }
+            end = s.until
+            for block in s.from / GRID..s.at / GRID { if w.written[block] == 0 { wrong(mut out, "it says that a block is there, and it is not") } }
+        }
+        if end != m.blocks * GRID && !(m.open && end == NO_END) { wrong(mut out, "the map has another size than the file") }
+        for span in w.plan.spans() {
+            for block in span.from / GRID..span.until / GRID { if !w.safe[block] { wrong(mut out, "it says that a block is safe, and it is not") } }
+        }
+        for n in w.written { if n > 1 { wrong(mut out, "a block was written twice") } }
+        if w.plan.lanes() > m.lanes { wrong(mut out, "too many lanes") }
+        // Every turn brings the end closer, so when nothing can happen any more, all has to be done.
+        if w.veins.is_empty() && w.orders.is_empty() && w.said.is_empty() && (!w.plan.is_whole() || w.plan.lanes() > 0) {
+            wrong(mut out, "everybody has stopped, and the file is not whole")
+        }
+    }
+}
+
+priv fn wrong(mut out: Vec<verify.FailureId>, what: str) {
+    out.push(verify.FailureId.invariant("map", verify.FailureKind.Custom(what.clone())))
+}
+
+priv fn end_vein(mut w: Fetch, i: u64, full: bool) {
+    let v = w.veins[i]
+    let _ = try w.veins.remove(i)
+    w.gone.push(v)
+    w.said.push(.Ended { lane: v.lane, at: v.at, full })
+}
+
+test "no byte is fetched twice, none is missing, and no claim is false" {
+    // Many lanes, then faults, then saves, then a lane that crawls, then a size that nobody knows.
+    let worlds = [
+        Veins { blocks: 5, lanes: 3, faults: 0, syncs: 0, rescues: 0 },
+        Veins { blocks: 4, lanes: 2, faults: 2, syncs: 0, rescues: 0 },
+        Veins { blocks: 3, lanes: 2, faults: 1, syncs: 2, rescues: 0 },
+        Veins { blocks: 3, lanes: 2, faults: 0, syncs: 1, rescues: 2 },
+        Veins { blocks: 2, lanes: 2, faults: 2, syncs: 2, rescues: 0, open: true },
+    ]
+    for m in move worlds {
+        let space = verify.spec<Veins, Fetch, Turn>(move m).explore(.{ name: "segments" })
+        assert space.states_len() > 1_000
+    }
+}
+
+test "a mistake in the map is found" {
+    for bug in [1u8, 2u8] {
+        let m = Veins { blocks: 4, lanes: 2, faults: 0, syncs: 0, rescues: 0, bug }
+        let found = verify.spec<Veins, Fetch, Turn>(move m).try_explore(.{ name: "segments" })
+        verify.breaks("bug $bug", found.verdict, .{}).assert_caught()
+    }
+}
+
+test "an old map is held to the size of the file" {
+    let parts: u64 = 0
+    for seed in 0..5_000u64 {
+        let t = std.tape.fresh(seed)
+        let size = t.pick(40)
+        let spans = [Span { from: i * 7 + t.pick(9), until: i * 7 + t.pick(16) } for i in 0..t.pick(6)]
+        let p = plan_of(.Some(size), spans)
+        let end: u64 = 0
+        let claimed = Vec.filled(50, false)
+        for s in spans { for i in s.from..std.num.max(s.from, s.until) { claimed[i] = true } }
+        for s in p.segments {
+            assert s.from == end && s.kept == s.at && s.at <= s.until
+            end = s.until
+            for i in s.from..s.at { assert claimed[i] }
+        }
+        assert end == size
+        // What it says is read back as the same.
+        assert plan_of(.Some(size), p.spans()) == p
+        let here = p.here()
+        if here > 0 && here < size && p.segments.len() > 2 { parts += 1 }
+        p.clip(t.pick(50))
+        assert p.here() <= here && plan_of(.Some(size), p.spans()).here() == p.here()
+    }
+    // The cases reach what they are for.
+    assert parts > 500
+}
+
+test "the spans of a good map are all kept" {
+    let spans: Vec<Span> = [Span { from: 0, until: 5 }, Span { from: 9, until: 12 }, Span { from: 20, until: 30 }]
+    for size in [Option.Some(30u64), .Some(31), .None] { assert plan_of(size, spans).spans() == spans }
+    assert plan_of(.Some(30), []).segments == [Segment { from: 0, kept: 0, at: 0, until: 30 }]
+    assert plan_of(.Some(0), []).is_whole() && !plan_of(.None, []).is_whole()
+}

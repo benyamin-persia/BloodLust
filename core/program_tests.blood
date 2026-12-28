@@ -1,0 +1,600 @@
+/// Tests of the built program, `build/bloodlust-core`, over its pipe and with real files. It is ended
+/// in the middle of its work, as by a crash, and has to go on from what the disk has.
+namespace bloodlust_core
+
+/// Only something that hangs takes this long. Nothing here depends on how fast the machine is.
+priv const PATIENCE: u64 = 60_000_000_000
+/// For so long the program is killed again and again, unless somebody asks for more.
+priv const KILLING: u64 = 10_000_000_000
+
+/// So many of the last lines are kept at least, to be shown when something is wrong.
+priv const TALE: u64 = 1_000
+
+/// The program, and around it the window, the servers and the veins.
+struct Program {
+    child: std.sys.IoChild
+    lines: Lines = Lines {}
+    home: str
+    w: World
+    /// The bytes that a server has, by `tag_of`.
+    things: Map<u64, std.bytes.Bytes> = Map.new()
+    /// The links that each download has had. When one changes after the last byte has come, the file is
+    /// still that of the link before.
+    links: Map<u64, Set<str>> = Map.new()
+    /// What somebody else has made in the folders, and whether it is a folder.
+    strange: Vec<(str, bool)> = []
+    seed: u64
+    /// How often it was started.
+    life: u64 = 1
+}
+
+priv const THEIRS: str = "not yours"
+
+fn system_name() -> str {
+    match std.os.target() { .Windows => "windows", .MacOs => "macos", _ => "linux" }
+}
+
+fn spawn_core() -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let file = if std.os.target() is .Windows { "bloodlust-core.exe" } else { "bloodlust-core" }
+    std.sys.spawn_io(std.sys.command(std.sys.Fs.resolve(path_in("build", file))?), std.sys.SpawnOptions.piped())?
+}
+
+fn Program.open(home: str, seed: u64) -> Program needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // The paths are those of the system that this runs on.
+    let p = Program { child: spawn_core()?, home: home.clone(), w: World { is_remote: true, home: home.clone(), windows: false, gulp: 100_000, ..World.new(seed) }, seed }
+    p.greet()
+    p
+}
+
+fn Program.greet(mut p: Program) {
+    p.w.send(.Hello { value: Hello { app_version: "1.0.0", data_dir: path_in(p.home, "data"), download_dir: path_in(p.home, "out"), os: system_name(), utc_offset: 0 } })
+    p.tell()
+}
+
+fn Program.tell(mut p: Program) {
+    for m in std.mem.take(mut p.w.to_core) {
+        let line = bare(std.json.encode(m))
+        p.note("> $line")
+        let _ = try p.child.write_all("$line\n")
+    }
+}
+
+/// Takes in what the program says for a moment. False when it says nothing any more, ever.
+fn Program.listen(mut p: Program, ms: u64) -> bool {
+    let buf = std.bytes.Bytes.new()
+    let n = p.child.read_stdout_within(mut buf, ms * 1_000_000) catch { std.sys.IoError { kind, .. } => return kind is .TimedOut }
+    if n == 0 { return false }
+    let fresh: Vec<str> = []
+    p.lines.feed(buf.view_of(), INPUT_LIMIT) { line => fresh.push(line.to_str() ?? "") }
+    for line in fresh {
+        p.note(line)
+        match try read_event(line) {
+            .Ok(event) => {
+                if event is .Downloads { changed, .. } {
+                    for d in changed {
+                        let _ = p.links.ensure(d.id, Set.new<str>())
+                        let _ = p.links.modify(d.id) { mut all => let _ = all.insert(d.url.clone()) }
+                    }
+                }
+                p.w.hear(event.clone())
+            }
+            .Err(_) => p.w.blame("it said $line")
+        }
+    }
+    true
+}
+
+fn thing(tag: u64, size: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(size + 8)
+    for i in 0..size / 8 + 1 { out.push_u64_le(std.hash.mix64(tag.wrapping_add(i))) }
+    out.truncate(size)
+    out
+}
+
+/// What the servers, the disk and the window do in a moment. A part of it is left for later.
+fn Program.turn(mut p: Program) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    p.w.steps += 1
+    if !p.listen(2) { return false }
+    for order in std.mem.take(mut p.w.orders) { p.do_order(order.clone())? }
+    for (id, call) in std.mem.take(mut p.w.calls) {
+        let reply = if call is .Trash { path, length } { p.trash(path, length) } else { p.w.answer(call.clone()) }
+        p.w.send(.Host { id, reply })
+    }
+    for _ in 0..2u64 { if p.w.lanes.len() > 0 { p.flow_on(p.w.pick(p.w.lanes.len()))? } }
+    if p.w.pick(10) == 0 { p.w.keep() }
+    for report in std.mem.take(mut p.w.reports) { p.w.send(.Vein(report.clone())) }
+    p.tell()
+    true
+}
+
+/// As the window does it.
+fn Program.trash(mut p: Program, path: str, length: u64) -> HostReply needs { std.sys.Fs } {
+    p.w.must_be_closed(path)
+    let Option.Some(seen) = sight_of(path) else { return .Done }
+    if seen.length != length { return .Failed(trouble_with(.Changed, .None)) }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { kind, .. } => return .Failed(trouble_of(kind)) }
+    .Done
+}
+
+fn Program.do_order(mut p: Program, move order: VeinOrder) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match order {
+        .Open { path, .. } => {
+            std.sys.Fs.make_dir_all(folder_of(path))?
+            let had = size_of(path)
+            if had is .None { std.sys.write_text(path, "")? }
+            p.w.make_file(path, had ?? 0)
+        }
+        .Close { flow, length: .Some(length) } => if p.w.flows.find_index({ f => f.flow == flow }) is .Some(i) {
+            let file = std.sys.Fs.open(p.w.flows[i].path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move file)
+            if std.sys.Fs.stat(p.w.flows[i].path)?.len > length { std.sys.Fs.truncate(file, length)? }
+        }
+        _ => {}
+    }
+    p.w.do_order(move order)
+}
+
+/// Bytes come on one lane, and go into the real file.
+fn Program.flow_on(mut p: Program, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let l: view WorldLane = p.w.lanes[i]
+    let (flow, lane, tag, from, at, to) = (l.flow, l.lane, l.tag, l.from, l.at, l.to)
+    let .Some(n) = p.w.flows.find_index({ f => f.flow == flow }) else { return }
+    let path = p.w.flows[n].path.clone()
+    p.w.flow_on(i)
+    let until = at
+    if p.w.lanes.find_index({ x => x.lane == lane && x.flow == flow }) is .Some(k) { until = p.w.lanes[k].at } else {
+        for r in p.w.reports { if r is .Ended { flow: f, lane: x, at: end, .. } && f == flow && x == lane { until = end } }
+    }
+    let .Some(bytes) = p.things.get_view(tag) else { return }
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    let _ = std.sys.Fs.write_at(file, to + (at - from), bytes.view_of()[at..until])?
+}
+
+fn Program.close(move p: Program) needs { std.sys.Process } {
+    let Program { child, .. } = move p
+    child.abort()
+}
+
+/// The program is gone from one moment to the next, if it has not ended by itself, and so is all that
+/// was on its way. Then it starts again.
+fn Program.kill(mut p: Program) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } { p.kill_before { _ => false }? }
+
+/// As if it had been killed right before the ledger heard of what `is_late` knows. The disk has it already.
+fn Program.kill_before(mut p: Program, is_late: Item -> bool from { is_late }) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let old = std.mem.replace(mut p.child, spawn_core()?)
+    old.abort()
+    let path = ledger_path(path_in(p.home, "data"))
+    while p.items()?.any(is_late) {
+        let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => return p.w.blame("the ledger is no text"), _ => ? }
+        let lines = std.text.split(text, "\n")
+        // Behind the last line there is nothing, or the half of one.
+        lines.truncate(lines.len() - 2)
+        std.sys.write_text(path, "${std.text.join(lines, "\n")}\n")?
+    }
+    p.life += 1
+    p.lines = Lines {}
+    p.w.stand_still()
+    p.w.calls = []
+    p.w.to_core = []
+    p.w.window = Seen {}
+    p.greet()
+}
+
+/// The program ends by itself, and the ledger has what the window has.
+fn Program.quit(mut p: Program) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    p.w.send(.Quit)
+    p.tell()
+    p.see_it_go()?
+    let (saved, known) = (p.saved()?, p.known())
+    if saved != known { p.w.blame("it saved $saved, and the window has $known") }
+}
+
+fn Program.see_it_go(mut p: Program) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while p.turn()? { if std.sys.Clock.now() > until { return p.w.blame("it does not go") } }
+    if !(p.child.wait_within(PATIENCE)? is .Some(_)) { return p.w.blame("it has gone silent and does not go") }
+}
+
+/// The list as the ledger has it.
+fn Program.saved(p: Program) -> Vec<(u64, Status)> needs { std.sys.Fs } fails { std.sys.IoError } { [(item.view.id, item.view.status) for item in p.items()?] }
+
+fn Program.items(p: Program) -> Vec<Item> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = ledger_path(path_in(p.home, "data"))
+    if !std.sys.Fs.exists(path)? { return [] }
+    let ledger = std.sys.Fs.read_regular_bounded(path, SAVED_LIMIT)?
+    let items: Vec<Item> = []
+    for line in fold_ledger(ledger.view_of()).live {
+        if read_item(ledger.view_of()[line.from..line.until]) is .Some(item) { items.push(item) }
+    }
+    items
+}
+
+/// The list as the window has it.
+fn Program.known(p: Program) -> Vec<(u64, Status)> {
+    let known: Vec<(u64, Status)> = []
+    for id in p.w.window.order { if p.w.window.downloads.get_view(id) is .Some(d) { known.push((id, status_at_rest(d.status))) } }
+    known
+}
+
+/// Files with sizes of their own, so that none is taken for another one, and a stream.
+fn Program.fill(mut p: Program) {
+    for i in 0..9u64 { p.serve(file_url(i), Served { size: i * 370_001, ranges: i % 4 != 3, tells_size: i % 3 != 2 }) }
+    let list = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n"
+    for i in 0..5u64 {
+        p.serve(piece_url(i), Served { size: 90_007 * (i + 1) })
+        list.push("#EXTINF:4,\n${piece_url(i)}\n")
+    }
+    p.w.web.insert("https://a.org/9.m3u8", Served { size: 0, media: "application/x-mpegurl", body: "$list#EXT-X-ENDLIST\n" })
+}
+
+fn Program.serve(mut p: Program, url: str, move s: Served) {
+    // The file may become another one a few times.
+    for version in 1..12u64 {
+        let tag = tag_of(url, Served { version, size: s.size })
+        if version == 1 || !url.contains("/p") { p.things.insert(tag, thing(tag, s.size)) }
+    }
+    p.w.web.insert(url.clone(), move s)
+}
+
+/// Whether the file is every byte of what is, or was, at an address that it has had.
+fn Program.is_whole(p: Program, d: Download) -> bool needs { std.sys.Fs } {
+    let there = std.sys.Fs.read_regular_bounded(path_in(d.folder, d.name), SAVED_LIMIT) catch { std.sys.IoError { .. } => return false }
+    if d.kind is .Stream {
+        let whole = std.bytes.Bytes.new()
+        for i in 0..5u64 {
+            let url = piece_url(i)
+            if p.w.web.get_view(url) is .Some(s) && p.things.get_view(tag_of(url, s)) is .Some(piece) { whole.push_bytes(piece.view_of()) }
+        }
+        return whole.len() > 0 && there.view_of() == whole.view_of()
+    }
+    for url in (p.links.get_cloned(d.id) ?? Set.new<str>()).items() {
+        let .Some(s) = p.w.web.get_view(url) else { continue }
+        for version in 1..s.version + 1 {
+            if p.things.get_view(tag_of(url, Served { version, size: s.size })) is .Some(one) && one.view_of() == there.view_of() { return true }
+        }
+    }
+    false
+}
+
+/// Somebody makes a file or a folder of their own where a download has its file or will have it.
+fn Program.be_strange(mut p: Program) needs { std.sys.Fs } {
+    if p.w.window.order.is_empty() { return }
+    let id = p.w.window.order[p.w.pick(p.w.window.order.len())]
+    let .Some(d) = p.w.window.downloads.get_view(id) else { return }
+    let path = path_in(d.folder, if p.w.pick(2) == 0 { d.name.clone() } else { numbered_name(d.name, 2) })
+    let kind = p.w.pick(4)
+    if kind == 1 { path = "$path.part" }
+    if kind == 2 { path = path_in(pieces_folder("$path.part"), "notes.txt") }
+    let is_folder = p.w.pick(4) == 0
+    // Something may be there, or its folder may just go.
+    let made = try {
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        if is_folder { std.sys.Fs.create_dir(path)? } else {
+            let file = std.sys.Fs.open(path, .CreateNew)?
+            defer std.sys.Fs.close_quiet(move file)
+            let _ = std.sys.Fs.write_at(file, 0, std.bytes.of_str(THEIRS).view_of())?
+        }
+    }
+    if made is .Ok(_) { p.strange.push((move path, is_folder)) }
+}
+
+fn has_theirs(path: str) -> bool needs { std.sys.Fs } {
+    let there = std.sys.Fs.read_regular_bounded(path, SAVED_LIMIT) catch { std.sys.IoError { .. } => return false }
+    there.view_of() == std.bytes.of_str(THEIRS).view_of()
+}
+
+/// They are as they were.
+fn Program.must_spare_strangers(mut p: Program) needs { std.sys.Fs, std.sys.Stdio } {
+    for (path, is_folder) in p.strange {
+        let there = if is_folder { (try std.sys.Fs.lstat(path)) is .Ok(s) && s.kind is .Dir } else { has_theirs(path) }
+        if !there { p.w.blame("somebody has lost $path") }
+    }
+    p.must_be_right()
+}
+
+/// They all answer again.
+fn Program.calm_servers(mut p: Program) { for i in 0..9u64 { let _ = p.w.web.modify(file_url(i)) { mut s => s.refuses = 0 } } }
+
+/// Goes on until every download is finished, and starts again what has lost its file.
+fn Program.settle(mut p: Program) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    p.calm_servers()
+    for i in 0..10u64 {
+        let url = if i == 9 { "https://a.org/9.m3u8" } else { file_url(i) }
+        if !(p.w.window.downloads.values().any { d => d.url == url }) { p.w.send(.Offer { value: one_link(url) }) }
+    }
+    p.w.send(.StartQueue { id: 100 })
+    // As long as one more gets done now and then, it goes on. Bytes that come are no sign: they may be
+    // the same ones for ever.
+    let (most, until) = (0u64, std.sys.Clock.now() + PATIENCE)
+    let next: u64 = 0
+    while p.w.wrong.is_empty() {
+        if std.sys.Clock.now() > next {
+            next = std.sys.Clock.now() + SECOND / 4
+            let open: Vec<str> = []
+            for id in p.w.window.order.clone() {
+                let .Some(d) = p.w.window.downloads.get_view(id) else { return p.w.blame("$id is in the order only") }
+                let lost = d.missing || d.status is .Failed
+                if lost || !(d.status is .Finished) { open.push("$id ${d.status} missing ${d.missing} ${d.done} of ${d.size} ${d.url} ${d.name} queue ${d.queue} ${d.fault}") }
+                if lost { p.w.send(.Restart { ids: [id] }) }
+            }
+            if open.is_empty() && p.w.window.downloads.len() >= 10 { return }
+            let done = p.w.window.order.len() - open.len()
+            if done > most {
+                most = done
+                until = std.sys.Clock.now() + PATIENCE
+            }
+            if std.sys.Clock.now() > until {
+                return p.w.blame("$done are done and no more:\n${std.text.join(open, "\n")}\nopen: ${[(f.flow, f.path.clone()) for f in p.w.flows]}, lanes: ${p.w.lanes}")
+            }
+            p.w.send(.ResumeAll)
+        }
+        if !p.turn()? { p.w.blame("it has gone") }
+    }
+}
+
+test "whenever the program is killed, every file is whole in the end" {
+    provide { std.sys.Host } {
+        // `BLOODLUST_KILLS=7:200` is 200 times with seed 7, however long that takes. How things fall also
+        // hangs on the clock, so the same seed is not always the same life.
+        let (seed, kills) = given_pair("BLOODLUST_KILLS", 1, 0)
+        let enough = std.sys.Clock.now() + KILLING
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        let p = Program.open(t.path(), seed)?
+        defer Program.close(move p)
+        p.fill()
+        while p.w.window.settings.is_empty() { assert p.turn()? }
+        // Parts that are small enough for files that are quickly compared.
+        let small = p.w.window.settings[0].clone()
+        small.downloads.smallest_part = 262_144
+        p.w.send(.SetSettings { value: small })
+        let life: u64 = 0
+        while if kills > 0 { life < kills } else { life < 40 && (life < 8 || std.sys.Clock.now() < enough) } {
+            life += 1
+            // At times it is not even there yet.
+            for _ in 0..p.w.pick(150) {
+                if p.w.window.settings.len() > 0 && p.w.pick(6) == 0 {
+                    if p.w.pick(8) == 0 { p.w.send(.ResumeAll) } else { p.w.poke() }
+                }
+                if p.w.pick(60) == 0 { p.be_strange() }
+                if !p.turn()? { p.w.blame("it has gone") }
+                p.must_be_right()
+            }
+            if life % 8 == 0 { p.quit()? }
+            p.kill()?
+            if life % 4 == 0 { p.calm_servers() }
+            p.must_be_right()
+        }
+        p.settle()?
+        p.must_spare_strangers()
+        for id in p.w.window.order.clone() {
+            if p.w.window.downloads.get_view(id) is .Some(d) && !p.is_whole(d) { p.w.blame("${d.name} is not whole") }
+        }
+        p.quit()?
+        assert p.strange.len() > 0
+        p.must_spare_strangers()
+        // There are cookies, links and logins in them.
+        assert is_private(path_in(t.path(), "data"))?
+    }
+}
+
+/// Goes on until the ledger has what the window has. The window hears of a thing a moment before that.
+fn Program.until_saved(mut p: Program) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while p.saved()? != p.known() {
+        if !p.turn()? || std.sys.Clock.now() > until { p.w.blame("it never saves what the window has") }
+        p.must_be_right()
+    }
+}
+
+/// Whether nobody but their owner can read the files in this folder. Windows has the folder of the
+/// user for that.
+fn is_private(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = std.sys.Fs.list(dir)?
+    for f in files { if std.sys.Fs.stat(path_in(dir, f.name))?.mode & 0o077 != 0 { return std.os.target() is .Windows } }
+    files.len() > 0
+}
+
+/// Keeps the last lines that went to and fro, for whoever has to find out why it went wrong.
+fn Program.note(mut p: Program, line: str) {
+    if p.w.tale.len() >= 2 * TALE { p.w.tale = p.w.tale[TALE..].to_vec() }
+    p.w.tale.push(line.clone())
+}
+
+/// A failed test shows only the first words, so all of them are printed before.
+fn Program.must_be_right(p: Program) needs { std.sys.Stdio } {
+    if !p.w.wrong.is_empty() {
+        std.sys.Stdio.eprintln("${p.w.told()}\n${p.w.wrong}\nseed ${p.seed}, life ${p.life}, turn ${p.w.steps}. In a kill test, to run it again: BLOODLUST_KILLS=${p.seed}:${p.life}")
+    }
+    assert p.w.wrong == ""
+}
+
+/// Goes on until something is true.
+fn Program.until(mut p: Program, what: str, holds: World -> bool from { holds }) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while !holds(p.w) {
+        if !p.turn()? || std.sys.Clock.now() > until { p.w.blame("never: $what") }
+        p.must_be_right()
+    }
+}
+
+test "it leaves in time when the veins are silent, and keeps what they have fetched" {
+    provide { std.sys.Host } {
+        for is_asked in [true, false] {
+            let t = std.r#test.TempDir.with_prefix("bloodlust")?
+            defer t.close_quiet()
+            let p = Program.open(t.path(), 2)?
+            defer Program.close(move p)
+            p.fill()
+            p.until("it is there") { w => w.window.settings.len() > 0 }?
+            p.w.send(.Offer { value: one_link("https://a.org/8.bin") })
+            p.until("some bytes") { w => w.window.downloads.get_view(1) is .Some(d) && d.done > 500_000 }?
+            p.w.keep()
+            for report in std.mem.take(mut p.w.reports) { p.w.send(.Vein(report.clone())) }
+            p.tell()
+            let from = std.sys.Clock.now()
+            if is_asked {
+                p.w.send(.Quit)
+                p.tell()
+            } else { p.child.close_stdin() }
+            while p.listen(100) { assert std.sys.Clock.now() - from < PATIENCE }
+            assert p.child.wait_within(PATIENCE)? is .Some(_)
+            let ledger = std.sys.Fs.read_text(ledger_path(path_in(t.path(), "data")))?
+            assert p.saved()? == p.known() && ledger.contains("\"spans\":[{\"from\":0,")
+            p.kill()?
+            p.settle()?
+            p.must_be_right()
+        }
+    }
+}
+
+test "one press is enough when the folder can be made at last" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        let p = Program.open(t.path(), 4)?
+        defer Program.close(move p)
+        p.fill()
+        p.until("it is there") { w => w.window.settings.len() > 0 }?
+        // A file is in the way of the folder. No system makes a folder in a file.
+        let in_the_way = path_in(t.path(), "taken")
+        std.sys.write_text(in_the_way, "")?
+        let settings = p.w.window.settings[0].clone()
+        settings.downloads.folder = path_in(in_the_way, "in")
+        p.w.send(.SetSettings { value: settings })
+        p.w.send(.Offer { value: one_link("https://a.org/1.bin") })
+        p.w.send(.Offer { value: one_link("https://a.org/2.bin") })
+        p.until("both say so") { w => w.window.downloads.len() == 2 && w.window.downloads.values().all({ d => d.status is .Failed }) }?
+        assert p.w.shown(1).fault is .Some(fault) && fault.kind is .Disk
+            && fault.title == "The file cannot be made there" && fault.detail.contains("taken")
+        // It is still so after a crash, and trying in vain does no harm.
+        p.until_saved()?
+        p.kill()?
+        p.until("it is there again") { w => w.window.downloads.len() == 2 }?
+        p.w.send(.Resume { ids: [1] })
+        p.until("it tries") { w => w.shown(1).status is .Preparing }?
+        p.until("in vain") { w => w.shown(1).status is .Failed }?
+        // The other one gets another folder.
+        p.w.send(.EditDownload { id: 2, change: .Folder(path_in(t.path(), "free")) })
+        p.w.send(.Resume { ids: [2] })
+        p.until("the second is done") { w => w.shown(2).status is .Finished }?
+        assert p.w.shown(2).folder == path_in(t.path(), "free")
+        std.sys.Fs.remove(in_the_way)?
+        p.w.send(.Resume { ids: [1] })
+        p.until("the first is done") { w => w.shown(1).status is .Finished }?
+        assert p.is_whole(p.w.shown(1)) && p.is_whole(p.w.shown(2))
+        p.must_be_right()
+    }
+}
+
+test "what was chosen is still chosen the next time" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        let p = Program.open(t.path(), 3)?
+        defer Program.close(move p)
+        p.until("it is there") { w => w.window.settings.len() > 0 && w.window.queues.len() > 0 }?
+        let settings = p.w.window.settings[0].clone()
+        settings.downloads.at_once = 7
+        settings.downloads.folder = path_in(t.path(), "elsewhere")
+        settings.look.columns = ["name", "speed"]
+        p.w.send(.SetSettings { value: settings })
+        let queue = Queue { id: 0, name: "Night \"shift\"", at_once: 2, ..p.w.window.queues[0].clone() }
+        p.w.send(.SaveQueue { value: queue })
+        p.until("a new queue") { w => w.window.queues.len() == 2 && w.window.settings[0].downloads.at_once == 7 }?
+        let before = (p.w.window.settings.clone(), p.w.window.queues.clone())
+        p.quit()?
+        p.kill()?
+        p.until("it is there again") { w => w.window.settings.len() > 0 && w.window.queues.len() > 0 }?
+        assert (p.w.window.settings.clone(), p.w.window.queues.clone()) == before
+        assert p.w.window.notices.is_empty()
+        p.must_be_right()
+    }
+}
+
+test "whatever the core writes in its folder is for its owner alone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        let data = path_in(t.path(), "data")
+        std.sys.Fs.make_dir_all(data)?
+        // Damaged files are put aside, and a ledger of old lines is written anew.
+        let line = std.bytes.Bytes.new()
+        put_line(test_item(1), mut line)
+        let one = line.view_of().to_str() ?? ""
+        for (name, text) in [("settings.json", "{"), ("realm.json", "{"), ("ledger.log", "$one\0\n${one.repeat(1_100)}")] { std.sys.write_text(path_in(data, name), text)? }
+        let long = size_of(path_in(data, "ledger.log")) ?? 0
+        let p = Program.open(t.path(), 3)?
+        defer Program.close(move p)
+        p.until("it is there") { w => w.window.settings.len() > 0 && w.window.downloads.len() == 1 }?
+        p.w.send(.SetSettings { value: Settings { ..p.w.window.settings[0].clone() } })
+        p.w.send(.SaveQueue { value: Queue { id: 0, name: "Night", ..p.w.window.queues[0].clone() } })
+        p.w.send(.EditDownload { id: 1, change: .Headers([Header { name: "Cookie", value: "a=1" }]) })
+        p.until("a new queue") { w => w.window.queues.len() == 2 }?
+        p.quit()?
+        let names = [f.name.clone() for f in std.sys.Fs.list(data)?]
+        for name in ["ledger.log", "settings.json", "realm.json"] {
+            assert names.contains(name) && names.any({ n => n.starts_with("$name.damaged-") })
+        }
+        assert (size_of(path_in(data, "ledger.log")) ?? long) < long / 100
+        assert is_private(data)?
+    }
+}
+
+/// Fetches one download into a folder that nobody else has.
+fn Program.finish_one(mut p: Program, url: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    p.fill()
+    p.until("it is there") { w => w.window.settings.len() > 0 }?
+    p.w.send(.Offer { value: Offer { folder: .Some(p.w.path("/other/0")), ..one_link(url) } })
+    p.until("it is finished") { w => w.window.order.len() == 1 && w.shown(1).status is .Finished }?
+    p.until_saved()?
+}
+
+test "killed between giving the name and writing that down, it knows its file again" {
+    provide { std.sys.Host } {
+        // The server tells the size, or does not, or it is a stream.
+        for (url, name) in [("https://a.org/1.bin", "1.bin"), ("https://a.org/2.bin", "2.bin"), ("https://a.org/9.m3u8", "9.ts")] {
+            let t = std.r#test.TempDir.with_prefix("bloodlust")?
+            defer t.close_quiet()
+            let p = Program.open(t.path(), 1)?
+            defer Program.close(move p)
+            p.finish_one(url)?
+            let folder = p.w.path("/other/0")
+            let before = sight_of(path_in(folder, name))
+            p.kill_before { item => item.view.status is .Finished }?
+            assert !(p.saved()?.any { x => x.1 is .Finished })
+            p.until("it is there") { w => w.window.order.len() == 1 }?
+            p.w.send(.ResumeAll)
+            p.until("it is finished") { w => w.shown(1).status is .Finished }?
+            // The same file, and no second one.
+            assert p.w.shown(1).name == name && before is .Some(_) && sight_of(path_in(folder, name)) == before
+            assert std.sys.Fs.list(folder)?.len() == 1 && p.is_whole(p.w.shown(1))
+            p.must_be_right()
+        }
+    }
+}
+
+test "killed between a move and writing that down, the moved file stays, and nobody writes over it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        let p = Program.open(t.path(), 1)?
+        defer Program.close(move p)
+        p.finish_one("https://a.org/2.bin")?
+        let (old, new) = (p.w.path("/other/0"), p.w.path("/other/1"))
+        p.w.send(.EditDownload { id: 1, change: .Folder(new.clone()) })
+        p.until("it has moved") { w => w.shown(1).folder == new }?
+        p.until_saved()?
+        let before = sight_of(path_in(new, "2.bin"))
+        p.kill_before { item => item.view.folder == new }?
+        p.until("it is missing in the old place") { w => w.window.order.len() == 1 && w.shown(1).folder == old && w.shown(1).missing }?
+        p.w.send(.Restart { ids: [1] })
+        p.until("it is finished again") { w => w.shown(1).status is .Finished && !w.shown(1).missing }?
+        p.w.send(.EditDownload { id: 1, change: .Folder(new.clone()) })
+        p.until("it has moved again") { w => w.shown(1).folder == new }?
+        assert p.w.shown(1).name == "2 (2).bin" && p.is_whole(p.w.shown(1))
+        assert before is .Some(_) && sight_of(path_in(new, "2.bin")) == before
+        p.must_be_right()
+    }
+}

@@ -1,0 +1,651 @@
+/// A small world for the engine: a window, servers, veins and a disk, all of it in memory. What
+/// takes time in the real one happens here in any order that luck picks, and anything may fail.
+namespace bloodlust_core
+
+/// What a server has at one address.
+pub struct Served {
+    size: u64
+    /// Names the content. Two addresses with the same one have the same file.
+    what: str = ""
+    tells_size: bool = true
+    ranges: bool = true
+    tells_tag: bool = true
+    /// Its tag, when it is not the one that follows from the content.
+    tag: str = ""
+    /// When it was changed, as the server says it.
+    modified: str = ""
+    /// Counts up when the file changes.
+    version: u64 = 1
+    media: str = "application/octet-stream"
+    disposition: str = ""
+    /// For a list or a page.
+    body: str = ""
+    /// The status that it answers with instead, or 0.
+    refuses: u16 = 0
+    /// How many seconds later one may ask again, as it says then.
+    retry_after: u64 = 0
+    /// So many connections it has at once. It is busy for any more.
+    at_once: u64 = std.u64.MAX
+}
+
+@derive(std.Show, Copy)
+pub struct WorldLane {
+    flow: u64
+    lane: u64
+    /// The file as it was when the server began to send it.
+    tag: u64
+    from: u64
+    at: u64
+    until: u64
+    to: u64
+    cipher: bool
+}
+
+pub struct WorldFlow {
+    groups: Vec<u64> = []
+    flow: u64
+    path: str
+    /// Lanes that ended since the last `Kept`.
+    ended: Vec<Place> = []
+}
+
+/// What the window knows, from nothing but the events.
+pub struct Seen {
+    order: Vec<u64> = []
+    downloads: Map<u64, Download> = Map.new()
+    queues: Vec<Queue> = []
+    settings: Vec<Settings> = []
+    draft: Option<Draft> = .None
+    notices: Vec<Notice> = []
+    omens: Vec<Omen> = []
+    countdown: Option<Countdown> = .None
+    pulse: Option<Pulse> = .None
+    detail: Option<Detail> = .None
+    update: Option<Update> = .None
+}
+
+pub struct World {
+    e: Engine
+    now: Now = Now { ns: 1_000_000_000, ms: 1_800_000_000_000 }
+    luck: u64
+    /// Of a hundred things, how many go wrong.
+    trouble: u64 = 0
+    web: Map<str, Served> = Map.new()
+    /// No time passes and no lane goes on, but for a test that says so.
+    frozen: bool = false
+    /// How much comes at once, at most.
+    gulp: u64 = std.u64.MAX
+    /// Everything is in this folder of a real disk, or nowhere.
+    home: str = ""
+    /// Its paths and its disk follow the rules of Windows.
+    windows: bool = false
+    /// By `key`, which is the path, but for a system that does not tell `A` from `a`.
+    disk: Map<str, DiskFile> = Map.new()
+    /// Folders with pieces of streams. They stay when the last piece is taken out.
+    folders: Set<str> = Set.new()
+    /// The ledger as it is on the disk.
+    ledger: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Nothing can be written into the ledger.
+    ledger_stuck: bool = false
+    saved_settings: str = ""
+    saved_realm: str = ""
+    secrets: Map<str, str> = Map.new()
+    trash: Vec<str> = []
+    left: Vec<After> = []
+    free: u64 = 1_000_000_000_000
+    window: Seen = Seen {}
+    /// How many places of each queue were taken a moment ago.
+    taken: Map<u64, u64> = Map.new()
+    /// Checksums of files. Any other has "0".
+    sums: Map<str, str> = Map.new()
+    /// A password. It may go to the servers and the keyring, and nowhere else.
+    hush: str = ""
+    /// Lines that could not be written yet.
+    held_lines: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    /// The engine is a program of its own, and these messages have to be brought to it.
+    is_remote: bool = false
+    /// Bytes a second of each group that has a limit, as the veins know it.
+    limits: Map<u64, u64> = Map.new()
+    /// When the window was asked for a text, and connections that a busy server did not want.
+    texts: Vec<i64> = []
+    knocks: u64 = 0
+    to_core: Vec<Msg> = []
+
+    calls: Vec<(u64, HostCall)> = []
+    orders: Vec<VeinOrder> = []
+    reports: Vec<VeinReport> = []
+    jobs: Vec<Vec<Job>> = [[], [], [], []]
+    /// Done, but the engine has not heard of it.
+    done: Vec<Vec<Report>> = [[], [], [], []]
+    flows: Vec<WorldFlow> = []
+    lanes: Vec<WorldLane> = []
+    steps: u64 = 0
+    /// How often it ended before everything was told: by a crash,
+    /// because its time was up, or on a full disk.
+    cut_short: u64 = 0
+    /// With `tells` it writes down everything that is said and done.
+    tells: bool = false
+    tale: Vec<str> = []
+    /// How many files were ever made.
+    files_made: u64 = 0
+    /// Files of somebody else, by `key`. Nothing may happen to them.
+    strange: Set<str> = Set.new()
+    /// Files that were moved away in this life: the download, and by `key` the place before.
+    moved: Vec<(u64, str)> = []
+    /// The places from which a file went to the trash.
+    trashed: Vec<str> = []
+    /// The one exception, as `ledger.blood` has it. Finished downloads whose line has a place that
+    /// their file has left: the power went between that and the next line about them.
+    astray: Set<u64> = Set.new()
+    /// The first thing that was wrong.
+    wrong: str = ""
+}
+
+/// Every second one has another system.
+pub fn World.new(seed: u64) -> World { World { e: Engine.new(), luck: seed, windows: seed % 2 == 1 } }
+
+/// How the system of this world writes a path.
+pub fn World.path(w: World, path: str) -> str {
+    if !w.home.is_empty() {
+        let to = w.home.clone()
+        for step in path.split("/") { if !step.is_empty() { to = path_in(to, step) } }
+        return to
+    }
+    if w.windows { "C:${std.text.replace(path, "/", "\\")}" } else { path.clone() }
+}
+
+/// Nothing goes on after this.
+pub fn World.blame(mut w: World, what: str) { if w.wrong.is_empty() { w.wrong = "$what (step ${w.steps})" } }
+
+/// Starts the engine with what the disk has.
+pub fn World.open(mut w: World) {
+    let folded = fold_ledger(w.ledger.view_of())
+    let items: Vec<Item> = []
+    for line in folded.live {
+        let read = read_item(w.ledger.view_of()[line.from..line.until])
+        if move read is .Some(item) { items.push(move item) }
+    }
+    let dir = w.path("/dl")
+    let settings = if w.saved_settings.is_empty() { default_settings(dir) } else { read_settings(w.saved_settings, dir) ?? default_settings(dir) }
+    let realm = if w.saved_realm.is_empty() { default_realm() } else { read_realm(w.saved_realm) ?? default_realm() }
+    if w.saved_settings.is_empty() {
+        settings.system.check_updates = false
+        settings.downloads.sort_into_categories = false
+        settings.downloads.smallest_part = 262_144
+    }
+    w.e = Engine.new()
+    w.window = Seen {}
+    w.limits = Map.new()
+    w.taken = Map.new()
+    let hello = Hello { app_version: "1.0.0", data_dir: w.path("/data"), download_dir: dir, os: if w.windows { "windows" } else { "linux" }, utc_offset: 0 }
+    let effects = w.e.start(Loaded { hello, settings, realm, items, last_id: folded.last_id, notices: [], luck: 7, key: "k" }, w.now)
+    w.act(move effects)
+}
+
+pub fn World.pick(mut w: World, n: u64) -> u64 {
+    w.luck = std.hash.mix64(w.luck.wrapping_add(0x9e3779b97f4a7c15))
+    w.luck % n
+}
+
+pub fn World.is_unlucky(mut w: World) -> bool { w.pick(100) < w.trouble }
+
+pub fn World.send(mut w: World, move m: Msg) {
+    if w.is_remote { return w.to_core.push(move m) }
+    if w.tells { w.tale.push("> $m") }
+    let effects = w.e.handle(.Msg(move m), w.now)
+    w.act(move effects)
+}
+
+pub fn World.act(mut w: World, move effects: Vec<Effect>) {
+    for effect in move effects {
+        match move effect {
+            .Say(event) => {
+                if !(event is .Host { .. } || event is .Vein(_)) {
+                    let line = std.bytes.Bytes.new()
+                    if !w.hush.is_empty() { write_event(event, mut line) }
+                    w.must_be_silent(line.view_of().to_str() ?? "", "the window")
+                }
+                if w.tells { w.tale.push(event_words(event)) }
+                w.hear(move event)
+            }
+            .Stop { work: stopped } => for i in 0..w.jobs[3].len() {
+                if w.jobs[3][i] is .Digest { id, work, .. } && (work == stopped || stopped == STOP_ALL) {
+                    let _ = try w.jobs[3].remove(i)
+                    w.done[3].push(.Digested { id, work, end: .None })
+                    break
+                }
+            }
+            .Run(job) => {
+                if w.tells { w.tale.push(job_words(job)) }
+                let lane = match job {
+                    .Append { .. } | .Save { .. } => 0u64
+                    .Claim { .. } | .Place { .. } | .Look { .. } | .Drop { .. } | .DropPieces { .. } => 1
+                    .Move { .. } | .Join { .. } => 2
+                    .Digest { .. } => 3
+                }
+                w.jobs[lane].push(move job)
+            }
+        }
+    }
+    w.check()
+}
+
+fn event_words(event: Event) -> str {
+    match event {
+        .Downloads { changed, gone } => {
+            let out = "gone $gone"
+            for d in changed { out.push(", ${d.id} ${d.name} ${d.url[14..]} ${d.status} ${d.done} ${if d.fault is .Some(f) { f.title.clone() } else { "" }}") }
+            out
+        }
+        .Order(ids) => "order $ids"
+        .Notice { value } => value.message.clone()
+        .Vein(.Open { flow, path, .. }) => "open $flow $path"
+        .Vein(.Draw { flow, lane, from, until, .. }) => "draw $flow $lane $from $until"
+        .Vein(.Close { flow, length }) => "close $flow $length"
+        .Vein(.Trim { flow, lane, until }) => "trim $flow $lane $until"
+        .Host { call: .Look { request }, .. } => "look ${request.url}"
+        .Host { call: .Trash { path, .. }, .. } => "trash $path"
+        _ => ""
+    }
+}
+
+pub fn job_words(job: Job) -> str {
+    match job {
+        .Append { .. } | .Save { .. } => ""
+        .Claim { id, claim } => "claim $id ${claim.folder} ${claim.name} ${claim.part.path}"
+        .Place { id, part, name, .. } => "place $id $part $name"
+        .Drop { own } => "drop ${own.path}"
+        .Move { id, own, folder, name } => "move $id ${own.path} $folder $name"
+        .Join { id, piece, target, at } => "join $id $piece $target $at"
+        _ => "job"
+    }
+}
+
+/// What has to be true at every moment.
+pub fn World.check(mut w: World) {
+    if !w.e.ready { return }
+    let order = w.e.list.order()
+    if w.window.order != order { w.blame("the window has the order ${w.window.order}, the core has $order") }
+    // Never more than there are places, but for those that had one when there were more.
+    w.count_places(0, w.e.settings.downloads.at_once)
+    for q in w.e.realm.queues.clone() { w.count_places(q.id, if q.running { q.at_once } else { 0 }) }
+    // No download has two runs, and every run holds its download.
+    for r in w.e.runs {
+        if w.e.runs.count({ x => x.id == r.id }) != 1 { w.blame("two runs for ${r.id}") }
+        if w.e.list.view(r.id) is .Some(item) && !item.held { w.blame("${r.id} runs and is not held") }
+    }
+}
+
+pub fn World.count_places(mut w: World, queue: u64, places: u32) {
+    let runs = w.e.runs.count { r => r.queue == queue }
+    if runs > std.num.max(places.to_u64(), w.taken.get_cloned(queue) ?? 0) { w.blame("$runs run in queue $queue, which has $places places") }
+    let may_start = w.e.leave_at is .None && w.e.network_known()
+    if may_start && runs < places.to_u64() && w.e.list.next_waiting(queue) is .Some(id) { w.blame("$id waits in queue $queue, where only $runs of $places places are taken") }
+    w.taken.insert(queue, runs)
+}
+
+pub fn World.hear(mut w: World, move event: Event) {
+    match move event {
+        .Downloads { changed, gone } => {
+            for id in gone {
+                w.window.order.retain { x => x != id }
+                let _ = w.window.downloads.remove(id)
+            }
+            for d in changed {
+                if !w.window.downloads.contains(d.id) { w.window.order.push(d.id) }
+                w.window.downloads.insert(d.id, d.clone())
+            }
+        }
+        .Order(ids) => w.window.order = move ids
+        .Queues(all) => w.window.queues = move all
+        .Settings { value } => w.window.settings = [move value]
+        .Draft(d) => w.window.draft = move d
+        .Notice { value } => w.window.notices.push(move value)
+        .Omen(o) => w.window.omens.push(move o)
+        .Countdown(c) => w.window.countdown = move c
+        .Pulse { value } => w.window.pulse = .Some(move value)
+        .Detail { value } => w.window.detail = .Some(move value)
+        .Update { value } => w.window.update = .Some(move value)
+        .Host { id, call } => {
+            if call is .Text { .. } { w.texts.push(w.now.ms) }
+            if call is .Look { request } | .Text { request, .. } | .Bytes { request, .. } { w.must_be_for(request) }
+            w.calls.push((id, move call))
+        }
+        .Vein(order) => {
+            if order is .Draw { request, .. } { w.must_be_for(request) }
+            w.orders.push(move order)
+        }
+        .Ready { .. } | .Categories(_) | .Sites(_) => {}
+    }
+}
+
+/// Lets one thing happen. False when nothing will ever happen again by itself.
+pub fn World.step(mut w: World) -> bool {
+    w.steps += 1
+    if !w.wrong.is_empty() { return false }
+    let ready: Vec<u64> = []
+    if w.orders.len() > 0 { ready.push(0) }
+    if w.reports.len() > 0 { ready.push(1) }
+    if w.calls.len() > 0 { ready.push(2) }
+    for i in 0..4u64 {
+        if w.jobs[i].len() > 0 { ready.push(3 + i) }
+        if w.done[i].len() > 0 { ready.push(7 + i) }
+    }
+    if w.frozen && ready.is_empty() { return false }
+    if w.lanes.len() > 0 && !w.frozen {
+        ready.push(11)
+        ready.push(11)
+        ready.push(12)
+    }
+    if ready.is_empty() || (!w.frozen && w.pick(12) == 0) { return w.wait(ready.is_empty()) }
+    match ready[w.pick(ready.len())] {
+        0 => {
+            let order = w.orders.remove(0) catch { NotFound => return true }
+            w.do_order(move order)
+        }
+        1 => {
+            let report = w.reports.remove(0) catch { NotFound => return true }
+            w.send(.Vein(move report))
+        }
+        2 => {
+            let n = w.pick(w.calls.len())
+            let (id, call) = w.calls.remove(n) catch { NotFound => return true }
+            let reply = w.answer(move call)
+            w.send(.Host { id, reply })
+        }
+        11 => {
+            let n = w.pick(w.lanes.len())
+            w.flow_on(n)
+        }
+        12 => w.keep()
+        n => if n < 7 {
+            let job = w.jobs[n - 3].remove(0) catch { NotFound => return true }
+            w.do_job_of(n - 3, move job)
+        } else {
+            let report = w.done[n - 7].remove(0) catch { NotFound => return true }
+            let effects = w.e.handle(.Report(move report), w.now)
+            w.act(move effects)
+        }
+    }
+    true
+}
+
+/// Time passes. With `jump` straight to the next moment that the engine waits for.
+pub fn World.wait(mut w: World, jump: bool) -> bool {
+    let due = w.e.due()
+    if jump && due is .None { return false }
+    let step = if jump && due is .Some(at) { at.saturating_sub(w.now.ns) } else { w.pick(50) * 1_000_000 }
+    w.pass(step)
+    true
+}
+
+pub fn World.pass(mut w: World, ns: u64) {
+    // A millisecond at least, or nothing would ever become older.
+    let step = std.num.max(ns, 1_000_000)
+    w.now = Now { ns: w.now.ns + step, ms: w.now.ms + (step / 1_000_000).to_i64() }
+    let effects = w.e.tick(w.now)
+    w.act(move effects)
+}
+
+/// Somebody sets the clock.
+pub fn World.clock_says(mut w: World, ms: i64) { w.now.ms = ms }
+
+/// Goes on until nothing happens any more.
+pub fn World.rest(mut w: World) {
+    let from = w.steps
+    while w.step() { if w.steps - from > 400_000 { w.blame("it never comes to rest") } }
+}
+
+// The servers.
+
+pub fn trouble_with(kind: TroubleKind, move answer: Option<Answer>) -> Trouble { Trouble { kind, detail: "", answer } }
+
+pub fn World.answer_of(w: World, url: str) -> Answer {
+    let none = Answer { status: 404, url: url.clone(), size: .None, ranges: false, etag: "", modified: "", media: "", disposition: "", retry_after: 0 }
+    let .Some(s) = w.web.get_view(url) else { return none }
+    if s.refuses != 0 { return Answer { status: s.refuses, retry_after: s.retry_after, ..none } }
+    Answer {
+        status: if s.ranges { 206 } else { 200 }, url: url.clone(), size: if s.tells_size { .Some(s.size) } else { .None }, ranges: s.ranges,
+        etag: if !s.tells_tag { "" } else if s.tag.is_empty() { "\"${tag_of(url, s)}\"" } else { s.tag.clone() }, modified: s.modified.clone(), media: s.media.clone(), disposition: s.disposition.clone(), retry_after: 0,
+    }
+}
+
+/// A server sends all of the file instead of a part when `If-Range` has not the sign that it gives.
+fn wants_all(request: Request, a: Answer) -> bool { !request.same_as.is_empty() && request.same_as != a.etag && request.same_as != a.modified }
+
+pub fn tag_of(url: str, s: Served) -> u64 { std.hash.wyhash("${if s.what.is_empty() { url } else { s.what }}#${s.version}", 0) }
+
+pub fn World.answer(mut w: World, move call: HostCall) -> HostReply {
+    match move call {
+        .Look { request } => {
+            if w.is_unlucky() { return .Failed(trouble_with(.Cut, .None)) }
+            let a = w.answer_of(request.url)
+            if a.status >= 400 { return .Failed(trouble_with(.Status, .Some(a.clone()))) }
+            .Answer(if wants_all(request, a) { Answer { status: 200, ranges: false, ..a } } else { a })
+        }
+        .Text { request, .. } => {
+            if w.is_unlucky() { return .Failed(trouble_with(.Silence, .None)) }
+            let a = w.answer_of(request.url)
+            if a.status >= 400 { return .Failed(trouble_with(.Status, .Some(a.clone()))) }
+            let body = if w.web.get_view(request.url) is .Some(s) { s.body.clone() } else { "" }
+            .Text { answer: a, body }
+        }
+        .Bytes { request, .. } => {
+            if w.is_unlucky() { return .Failed(trouble_with(.Cut, .None)) }
+            let a = w.answer_of(request.url)
+            if a.status >= 400 { return .Failed(trouble_with(.Status, .Some(a.clone()))) }
+            .Bytes { answer: a, hex: "0123456789abcdef0123456789abcdef" }
+        }
+        .Space { .. } => .Space { free: w.free }
+        .Trash { path, length } => {
+            if w.has_file(path) && !(w.sight(path) is .Some(seen) && seen.length == length) { return .Failed(trouble_with(.Changed, .None)) }
+            w.must_be_closed(path)
+            w.trashed.push(w.key(path))
+            let _ = w.take_file(path)
+            w.trash.push(path)
+            .Done
+        }
+        .Date { .. } => .Done
+        .Keep { name, secret } => {
+            if secret.is_empty() { let _ = w.secrets.remove(name) } else { w.secrets.insert(name, secret) }
+            .Done
+        }
+        .Recall { name } => .Secret { secret: w.secrets.get_cloned(name) ?? "" }
+        .Leave { after } => {
+            w.left.push(after)
+            .Done
+        }
+    }
+}
+
+// The veins.
+
+pub fn World.do_order(mut w: World, move order: VeinOrder) {
+    match move order {
+        .Open { flow, path, groups, .. } => {
+            if w.is_unlucky() { return w.reports.push(.Broken { flow, trouble: trouble_with(.Refused, .None) }) }
+            if path.is_empty() { w.blame("a file without a name") }
+            if w.flows.any({ f => f.path == path }) { w.blame("$path is open twice") }
+            w.must_be_ours(path)
+            if !w.has_file(path) { w.make_file(path, 0) }
+            if folder_of(path).ends_with(".pieces") { w.folders.insert(folder_of(path)) }
+            let length = w.length_of(path) ?? 0
+            w.flows.push(WorldFlow { flow, path, groups })
+            w.reports.push(.Opened { flow, length })
+        }
+        .Draw { flow, lane, request, from, until, to, size, whole, cipher } => {
+            let a = w.answer_of(request.url)
+            let s = w.web.get_view(request.url)
+            let end = if s is .Some(x) { x.size } else { 0 }
+            let bad: Option<Trouble> = if w.is_unlucky() {
+                .Some(trouble_with(if w.pick(2) == 0 { .Cut } else { .Silence }, .None))
+            } else if a.status >= 400 {
+                .Some(trouble_with(.Status, .Some(a.clone())))
+            } else if s is .Some(x) && w.lanes.count({ l => l.tag == tag_of(request.url, x) }) >= x.at_once {
+                w.knocks += 1
+                .Some(trouble_with(.Status, .Some(Answer { status: 503, ..a.clone() })))
+            } else if !whole && a.ranges && from >= end {
+                .Some(trouble_with(.Status, .Some(Answer { status: 416, size: .Some(end), ..a.clone() })))
+            } else if (!whole && !a.ranges) || wants_all(request, a) || (size is .Some(n) && a.size is .Some(m) && n != m) {
+                .Some(trouble_with(.Changed, .Some(Answer { ranges: false, ..a.clone() })))
+            } else {
+                .None
+            }
+            if bad is .Some(t) { return w.reports.push(.Ended { flow, lane, at: from, end: .Failed(t) }) }
+            if !(w.flows.any { f => f.flow == flow }) { return }
+            w.lanes.push(WorldLane { flow, lane, tag: if s is .Some(x) { tag_of(request.url, x) } else { 0 }, from, at: from, until: std.num.min(until ?? end, end), to, cipher: cipher is .Some(_) })
+            w.reports.push(.Began { flow, lane, answer: a })
+        }
+        .Trim { flow, lane, until } => {
+            let .Some(i) = w.lanes.find_index({ l => l.lane == lane }) else { return }
+            let end = std.num.max(until, w.lanes[i].at)
+            if end < w.lanes[i].until { w.lanes[i].until = end }
+            w.reports.push(.Trimmed { flow, lane, until: w.lanes[i].until })
+            if w.lanes[i].at == w.lanes[i].until { w.end_lane(i, .Full) }
+        }
+        .Halt { lane, .. } => if w.lanes.find_index({ l => l.lane == lane }) is .Some(i) { w.end_lane(i, .Halted) }
+        .Close { flow, length } => {
+            let .Some(i) = w.flows.find_index({ f => f.flow == flow }) else { return }
+            while w.lanes.find_index({ l => l.flow == flow }) is .Some(n) { w.end_lane(n, .Halted) }
+            let f = w.flows.remove(i) catch { NotFound => return }
+            w.on_file(f.path) { mut file =>
+                if length is .Some(n) { file.cut(n) }
+                for b in mut file.bits { b.safe = true }
+            }
+            w.reports.push(.Closed { flow })
+        }
+        .Limit { group, rate } => if rate == 0 { let _ = w.limits.remove(group) } else { w.limits.insert(group, rate) }
+        .Network { .. } => {}
+    }
+}
+
+pub fn World.end_lane(mut w: World, i: u64, move end: End) {
+    let l = w.lanes.swap_remove(i) catch { NotFound => return }
+    let place = Place { flow: l.flow, lane: l.lane, at: if l.cipher { l.at - l.from } else { l.at } }
+    if w.flows.find_index({ f => f.flow == l.flow }) is .Some(n) { w.flows[n].ended.push(place) }
+    let full = l.at == l.until
+    w.reports.push(.Ended { flow: l.flow, lane: l.lane, at: place.at, end: if full { .Full } else { end } })
+}
+
+/// Bytes come in on one lane.
+pub fn World.flow_on(mut w: World, i: u64) {
+    let l: view WorldLane = w.lanes[i]
+    let (flow, lane, tag, from, at, until, to) = (l.flow, l.lane, l.tag, l.from, l.at, l.until, l.to)
+    if w.is_unlucky() { return w.end_lane(i, .Failed(trouble_with(.Cut, .None))) }
+    let left = until - at
+    let more = std.num.min(w.gulp, if left <= 1_000 || w.pick(3) == 0 { left } else { 1 + w.pick(left) })
+    let path = if w.flows.find_index({ f => f.flow == flow }) is .Some(n) { w.flows[n].path.clone() } else { return }
+    w.on_file(path) { mut file => file.write(Bit { from: to + (at - from), until: to + (at - from) + more, tag, source: at, flow }) }
+    if w.disk.get_view(w.key(path)) is .Some(file) && file.clash { w.blame("two lanes have written $path at $at") }
+    w.lanes[i].at = at + more
+    if more > 0 && w.pick(2) == 0 { w.reports.push(.Moved([Place { flow, lane, at: at + more }])) }
+    if at + more == until { w.end_lane(i, .Full) }
+}
+
+// The disk.
+
+fn World.must_be_silent(mut w: World, text: str, who: str) {
+    if !w.hush.is_empty() && text.contains(w.hush) { w.blame("a password goes to $who: $text") }
+}
+
+/// The life is over, and the ledger is all that is left of it.
+fn World.look_astray(mut w: World) {
+    for (status, id, path) in w.lines() {
+        if !(status is .Finished) { continue }
+        let place = w.key(path)
+        // One that was brought back before its file was in the trash may have it, and its line is right.
+        let has_file = w.e.list.view(id) is .Some(item) && item.has_file_at(folder_of(path), leaf_of(path), w.windows)
+        if (!has_file && w.trashed.contains(place)) || w.moved.contains((id, place)) { let _ = w.astray.insert(id) }
+    }
+    w.moved = []
+    w.trashed = []
+}
+
+/// What the ledger says of every download: its status, its id and its place. Of a missing one it does
+/// not say that there is a file.
+fn World.lines(w: World) -> Vec<(Status, u64, str)> {
+    let out: Vec<(Status, u64, str)> = []
+    for line in fold_ledger(w.ledger.view_of()).live {
+        if read_item(w.ledger.view_of()[line.from..line.until]) is .Some(i) && !i.view.missing { out.push((i.view.status, i.view.id, path_in(i.view.folder, i.view.name))) }
+    }
+    out
+}
+
+/// The power goes. What was not safe may be lost, and what was on its way is.
+pub fn World.crash(mut w: World) {
+    if w.tells { w.tale.push("the power goes") }
+    w.cut_short += 1
+    // The line that was being written is there in part.
+    if w.jobs[0].len() > 0 && w.jobs[0][0] is .Append { lines, .. } && lines.len() > 0 {
+        let n = w.pick(lines.len())
+        w.ledger.push_bytes(lines.view_of()[0..n])
+    }
+    for path in w.disk.keys() {
+        let luck = w.pick(2) == 0
+        w.on_file(path) { mut f => f.bits = [Bit { flow: 0, ..b } for b in f.bits if b.safe || luck] }
+    }
+    let sound = fold_ledger(w.ledger.view_of()).sound
+    w.ledger.truncate(sound)
+    w.look_astray()
+    w.calls = []
+    w.jobs = [[], [], [], []]
+    w.held_lines.clear()
+    w.stand_still()
+    w.open()
+}
+
+fn World.stand_still(mut w: World) {
+    w.orders = []
+    w.reports = []
+    w.done = [[], [], [], []]
+    w.flows = []
+    w.lanes = []
+}
+
+/// Leaves as the program does, and sees that the list is saved as the window has it.
+pub fn World.quit(mut w: World) {
+    w.send(.Quit)
+    while !w.e.may_go() { if !w.step() { return w.blame("it does not go") } }
+    let under_way = w.e.at_work
+    if w.tells { w.tale.push("the program leaves, with $under_way jobs under way") }
+    let last = w.e.last_jobs()
+    for job in move last { w.act([.Run(move job)]) }
+    for i in 0..4u64 {
+        let jobs = std.mem.take(mut w.jobs[i])
+        for job in move jobs { w.do_job_of(i, move job) }
+    }
+    // The window does what it was asked for, though nobody hears the answers.
+    let calls = std.mem.take(mut w.calls)
+    for (_, call) in move calls { let _ = w.answer(move call) }
+    for path in w.disk.keys() { w.on_file(path) { mut f => f.bits = [Bit { flow: 0, ..b } for b in f.bits] } }
+    w.stand_still()
+    if under_way > 0 || w.held_lines.len() > 0 { w.cut_short += 1 }
+    // What the disk did not take is lost.
+    let had = w.astray.len()
+    w.look_astray()
+    if w.held_lines.len() > 0 { return w.held_lines.clear() }
+    if under_way == 0 && w.astray.len() > had { w.blame("it left in peace, and ${w.astray} are not where the ledger says") }
+    let saved: Vec<(u64, Status)> = []
+    for line in fold_ledger(w.ledger.view_of()).live {
+        if read_item(w.ledger.view_of()[line.from..line.until]) is .Some(item) { saved.push((item.view.id, item.view.status)) }
+    }
+    let known: Vec<(u64, Status)> = []
+    for id in w.window.order { if w.window.downloads.get_view(id) is .Some(d) { known.push((id, status_at_rest(d.status))) } }
+    if saved != known { w.blame("it saved $saved, and the window has $known") }
+}
+
+/// The last of what was said and done, as much as a failed test shows.
+pub fn World.told(w: World) -> str {
+    let out: Vec<str> = []
+    let length: u64 = 0
+    let i = w.tale.len()
+    while i > 0 && length < 15_000 {
+        i -= 1
+        if w.tale[i].is_empty() { continue }
+        length += w.tale[i].len() + 1
+        out.push(w.tale[i].clone())
+    }
+    out.reverse()
+    std.text.join(out, "\n")
+}

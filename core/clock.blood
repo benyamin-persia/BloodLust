@@ -1,0 +1,166 @@
+/// What happens because of the time, or because everything is done.
+namespace bloodlust_core
+
+/// How long a person has to say no before the computer is left.
+priv const COUNTDOWN: i64 = 60_000
+/// The clock is looked at this often at least while it matters: it may be set, or the computer may
+/// have slept.
+priv const LOOK_AT_CLOCK: u64 = 60 * SECOND
+priv const UPDATE_EVERY: i64 = 86_400_000
+
+pub struct ClockState {
+    /// When to look at the clock again.
+    pub due: u64 = 0
+    pub countdown: Option<Countdown> = .None
+    /// When it ends. Its own time is by the clock on the wall, which somebody may set.
+    pub ends: u64 = 0
+    /// What a queue that is done wants, as soon as nothing else runs.
+    pub wish: Option<Countdown> = .None
+    /// Something has run since the last time that everything was done.
+    pub worked: bool = false
+}
+
+pub fn Engine.run_clock(mut e: Engine) {
+    if e.now.ns < e.clock.due { return }
+    e.count_down()
+    e.run_schedules()
+    e.ask_for_update()
+    e.clock.due = e.next_look()
+}
+
+/// The next moment that means something, but not too far away.
+priv fn Engine.next_look(e: Engine) -> u64 {
+    let next = std.i64.MAX
+    for m in e.realm.marks { if m.stop_at is .Some(at) { next = std.num.min(next, at) } }
+    for q in e.realm.queues { if next_start(q.schedule, e.now.ms, e.hello.utc_offset) is .Some(at) { next = std.num.min(next, at) } }
+    if e.settings.system.check_updates { next = std.num.min(next, e.realm.asked_update + UPDATE_EVERY) }
+    let end = if e.clock.countdown is .Some(_) { e.clock.ends } else { std.u64.MAX }
+    if next == std.i64.MAX { return end }
+    let wait = std.num.max(next - e.now.ms, 1).to_u64()
+    std.num.min(end, e.now.ns + if wait > LOOK_AT_CLOCK / 1_000_000 { LOOK_AT_CLOCK } else { wait * 1_000_000 })
+}
+
+priv fn Engine.run_schedules(mut e: Engine) {
+    let (now, offset) = (e.now.ms, e.hello.utc_offset)
+    for q in e.realm.queues.clone() {
+        let mark = e.mark_of(q.id)
+        if mark.stop_at is .Some(at) && at <= now {
+            e.set_mark(Mark { stop_at: .None, ..mark })
+            e.stop_queue(q.id)
+        }
+        let .Some(w) = window_now(q.schedule, now, offset) else { continue }
+        // Each start is acted on once. After that a person decides.
+        let last = e.mark_of(q.id)
+        if is_same_start(last.started, w.start) {
+            if last.started != w.start && last.stop_at is .Some(_) { e.set_mark(Mark { queue: q.id, started: w.start, stop_at: .Some(w.until) }) }
+            continue
+        }
+        e.start_queue(q.id)
+        e.set_mark(Mark { queue: q.id, started: w.start, stop_at: if w.stops { .Some(w.until) } else { .None } })
+    }
+}
+
+priv fn Engine.mark_of(e: Engine, queue: u64) -> Mark {
+    e.realm.marks.find({ m => m.queue == queue }) ?? Mark { queue, started: 0, stop_at: .None }
+}
+
+priv fn Engine.set_mark(mut e: Engine, mark: Mark) {
+    e.realm.marks.retain { m => m.queue != mark.queue }
+    e.realm.marks.push(mark)
+    e.saving_realm.wanted = true
+}
+
+/// With another schedule, the old stop means nothing any more, and a window that is open counts.
+pub fn Engine.schedule_changed(mut e: Engine, queue: u64) { e.realm.marks.retain { m => m.queue != queue } }
+
+pub fn Engine.start_queue(mut e: Engine, id: u64) { e.run_queue(id, true) }
+
+pub fn Engine.stop_queue(mut e: Engine, id: u64) {
+    e.run_queue(id, false)
+    // Those in its places wait for the next start. One that a person has started goes on.
+    for d in [r.id for r in e.runs if r.queue == id] { e.put_back(d) }
+}
+
+priv fn Engine.run_queue(mut e: Engine, id: u64, running: bool) {
+    let .Some(i) = e.realm.queues.find_index({ q => q.id == id }) else { return }
+    if e.realm.queues[i].running == running { return }
+    e.realm.queues[i].running = running
+    e.queues_changed()
+}
+
+/// Gives every free place to the next one that waits for it.
+pub fn Engine.fill_places(mut e: Engine) {
+    if e.leave_at is .Some(_) || !e.network_known() { return }
+    e.fill(0, e.settings.downloads.at_once)
+    for i in 0..e.realm.queues.len() { if e.realm.queues[i].running { e.fill(e.realm.queues[i].id, e.realm.queues[i].at_once) } }
+}
+
+priv fn Engine.fill(mut e: Engine, queue: u64, places: u32) {
+    let taken = e.runs.count { r => r.queue == queue }
+    while taken < places.to_u64() && e.list.next_waiting(queue) is .Some(id) {
+        e.start_run(id, queue)
+        taken += 1
+    }
+}
+
+/// Sees when everything is done.
+pub fn Engine.watch_for_end(mut e: Engine) {
+    if !e.clock.worked || e.runs.len() > 0 || e.leave_at is .Some(_) { return }
+    if e.list.next_waiting(0) is .Some(_) || e.retries.first_cloned() is .Some(_) { return }
+    if e.realm.queues.any({ q => q.running && e.list.next_waiting(q.id) is .Some(_) }) { return }
+    e.clock.worked = false
+    let wish = std.mem.replace(mut e.clock.wish, .None)
+    if !(e.settings.downloads.after is .Nothing) {
+        let all_done = !(e.list.items.any { i => !(i.view.status is .Finished) })
+        wish = .Some(Countdown { after: e.settings.downloads.after, at: 0, reason: if all_done { "Everything is downloaded." } else { "Nothing is running any more." } })
+        e.settings.downloads.after = .Nothing
+        e.saving_settings.wanted = true
+        e.dirty.settings = true
+    }
+    if move wish is .Some(c) { e.start_countdown(c.after, c.reason) }
+}
+
+/// The last run of a queue may have ended.
+pub fn Engine.queue_ended(mut e: Engine, id: u64) {
+    let .Some(q) = e.realm.queue(id) else { return }
+    if !q.running || e.runs.any({ r => r.queue == id }) || e.list.next_waiting(id) is .Some(_) { return }
+    if e.retries.to_vec_cloned().any({ r => e.list.view(r.1) is .Some(item) && item.view.queue == .Some(id) }) { return }
+    let (name, after, stops) = (q.name.clone(), q.after, q.stop_when_empty)
+    if !(after is .Nothing) { e.clock.wish = .Some(Countdown { after, at: 0, reason: "The queue \"$name\" is done." }) }
+    e.say(.Omen(.QueueDone { id, name }))
+    if stops { e.stop_queue(id) }
+}
+
+priv fn Engine.start_countdown(mut e: Engine, after: After, reason: str) {
+    e.clock.countdown = .Some(Countdown { after, at: e.now.ms + COUNTDOWN, reason: reason.clone() })
+    e.clock.ends = e.now.ns + COUNTDOWN.to_u64() * 1_000_000
+    e.clock.due = 0
+    e.dirty.countdown = true
+}
+
+priv fn Engine.count_down(mut e: Engine) {
+    let .Some(c) = e.clock.countdown else { return }
+    if e.now.ns >= e.clock.ends { return e.leave_now() }
+    let at = e.now.ms + ((e.clock.ends - e.now.ns) / 1_000_000).to_i64()
+    if (at - c.at).abs() < 1_000 { return }
+    e.clock.countdown = .Some(Countdown { after: c.after, at, reason: c.reason.clone() })
+    e.dirty.countdown = true
+}
+
+pub fn Engine.leave_now(mut e: Engine) {
+    let .Some(c) = e.clock.countdown else { return }
+    let after = c.after
+    e.cancel_after()
+    e.ask(.Leave, .Leave { after })
+}
+
+pub fn Engine.cancel_after(mut e: Engine) {
+    if e.clock.countdown is .Some(_) { e.dirty.countdown = true }
+    e.clock.countdown = .None
+}
+
+priv fn Engine.ask_for_update(mut e: Engine) {
+    // A clock that was set back must not keep it from asking for years.
+    let passed = e.now.ms - e.realm.asked_update
+    if e.settings.system.check_updates && (passed >= UPDATE_EVERY || passed < 0) { e.check_update() }
+}

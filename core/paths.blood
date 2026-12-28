@@ -1,0 +1,25 @@
+/// Paths as the system writes them. Every path here is a whole one, so its beginning says which rules
+/// it follows: `/` on most systems, a drive or a share on Windows.
+namespace bloodlust_core
+
+pub fn flavor_of(path: str) -> std.path.PathFlavor {
+    if path.starts_with("/") { return .Posix }
+    if std.path.is_abs_in(.Windows, path) { .Windows } else { std.path.host_flavor() }
+}
+
+pub fn path_in(dir: str, child: str) -> str { std.path.join_in(flavor_of(dir), dir, child) }
+
+/// Empty for a bare name.
+pub fn folder_of(path: str) -> str { (std.path.parent_view_in(flavor_of(path), path) ?? "").to_owned() }
+
+/// The last step of a path.
+pub fn leaf_of(path: str) -> str { (std.path.file_name_view_in(flavor_of(path), path) ?? "").to_owned() }
+
+/// `folder` itself when it is a whole path, and inside of `base` otherwise. Never with a separator at
+/// the end, so that one folder has one path.
+pub fn folder_in(base: str, folder: str) -> str {
+    let flavor = flavor_of(base)
+    let plain = folder.trim()
+    let whole = if plain.is_empty() { base.clone() } else if std.path.is_abs_in(flavor, plain) { plain.clone() } else { path_in(base, plain) }
+    std.path.trim_dir_in(flavor, whole)
+}

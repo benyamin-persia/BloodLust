@@ -1,0 +1,95 @@
+/// Limits, from what a person sets to what the veins have to keep.
+namespace bloodlust_core
+
+priv const HERE: str = "https://a.org/one.bin"
+priv const THERE: str = "https://files.b.org/two.bin"
+
+/// The limits that hold for the open file of this download, the least first. The one for everything
+/// counts for every file.
+priv fn World.limits_of(w: World, id: u64) -> Vec<u64> {
+    let .Some(item) = w.e.list.view(id) else { return [] }
+    let groups: Vec<u64> = [0]
+    for f in w.flows { if f.path == item.part { groups.append_copy(f.groups) } }
+    let out: Vec<u64> = []
+    for g in groups { if w.limits.get_cloned(g) is .Some(rate) { out.push(rate) } }
+    out.sort()
+    out
+}
+
+priv fn World.is_flowing(w: World, id: u64) -> bool {
+    w.shown(id).status is .Running && w.e.list.view(id) is .Some(item) && w.flows.any({ f => f.path == item.part && w.lanes.any({ l => l.flow == f.flow }) })
+}
+
+/// Lets things happen until the veins have what was just set, and every download flows.
+priv fn World.settle_limits(mut w: World) {
+    for _ in 0..300u64 { let _ = w.step() }
+    w.until("all of them") { w => w.window.order.all { id => w.is_flowing(id) } }
+}
+
+priv fn World.set_queue_limit(mut w: World, name: str, limit: u64) {
+    let q = Queue { id: 0, name: name.clone(), at_once: 2, running: false, schedule: w.window.queues[0].schedule.clone(), stop_when_empty: false, limit, after: .Nothing }
+    if w.window.queues.find_index({ x => x.name == name }) is .Some(i) { q.id = w.window.queues[i].id }
+    w.send(.SaveQueue { value: q })
+}
+
+priv fn World.set_site_limit(mut w: World, host: str, limit: u64) {
+    let id: u64 = 0
+    if w.e.realm.sites.find_index({ s => s.host == host }) is .Some(i) { id = w.e.realm.sites[i].id }
+    w.send(.SaveSite { value: Site { id, host: host.clone(), connections: 0, limit, user_agent: "", user: "", password: "", has_password: false } })
+}
+
+priv fn World.set_limit(mut w: World, limited: bool, limit: u64) {
+    let s = w.window.settings[0].clone()
+    s.downloads.limited = limited
+    s.downloads.limit = limit
+    w.send(.SetSettings { value: s })
+}
+
+test "limits for everything, for a queue, for a server and for one download reach the veins, also while it runs" {
+    for seed in 0..10u64 {
+        let w = World.with(seed, Served { size: 1 })
+        w.gulp = 10
+        for url in [HERE, THERE] { w.web.insert(url.clone(), Served { size: 1_000_000_000 }) }
+        w.set_queue_limit("One", 100)
+        w.set_queue_limit("Two", 200)
+        w.set_site_limit("*.b.org", 300)
+        let queues = [q.id for q in w.window.queues if q.name == "One" || q.name == "Two"]
+        for id in queues { w.send(.StartQueue { id }) }
+        for (url, i) in [(HERE, 0u64), (THERE, 1)] { w.send(.Offer { value: Offer { queue: .Some(queues[i]), ..one_link(url) } }) }
+        w.settle_limits()
+        assert w.limits_of(1) == [100] && w.limits_of(2) == [200, 300]
+        w.send(.EditDownload { id: 1, change: .Limit(50) })
+        w.set_limit(true, 400)
+        w.settle_limits()
+        assert w.limits_of(1) == [50, 100, 400] && w.limits_of(2) == [200, 300, 400]
+        // Another number for each of them.
+        w.send(.EditDownload { id: 1, change: .Limit(51) })
+        w.set_queue_limit("One", 101)
+        w.set_queue_limit("Two", 201)
+        w.set_site_limit("*.b.org", 301)
+        w.set_limit(true, 401)
+        w.settle_limits()
+        assert w.limits_of(1) == [51, 101, 401] && w.limits_of(2) == [201, 301, 401]
+        // A rule for a server that both have, and one that says it more exactly.
+        w.set_site_limit("a.org", 500)
+        w.set_site_limit("files.b.org", 501)
+        w.settle_limits()
+        assert w.limits_of(1) == [51, 101, 401, 500] && w.limits_of(2) == [201, 401, 501]
+        // Into the other queue, and all of them away again.
+        w.send(.SetQueue { ids: [1], queue: .Some(queues[1]) })
+        w.settle_limits()
+        assert w.limits_of(1) == [51, 201, 401, 500]
+        for site in w.e.realm.sites.clone() { w.send(.RemoveSite { id: site.id }) }
+        w.send(.EditDownload { id: 1, change: .Limit(0) })
+        w.set_limit(false, 401)
+        w.settle_limits()
+        assert w.limits_of(1) == [201] && w.limits_of(2) == [201]
+        w.send(.RemoveQueue { id: queues[1] })
+        w.settle_limits()
+        assert w.limits_of(1).is_empty() && w.limits_of(2).is_empty() && w.wrong == ""
+        // Nor do the veins keep one that nobody has any more: a file that stays open would still go by it.
+        w.send(.RemoveQueue { id: queues[0] })
+        w.settle_limits()
+        assert w.limits.is_empty()
+    }
+}

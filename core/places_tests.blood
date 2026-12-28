@@ -1,0 +1,185 @@
+/// Who gets a place, proved for a small world: the engine itself, three downloads, one queue, a place
+/// in it and one outside. From the start it takes every turn that a person, a server or the time can
+/// take, until no turn leads to anything new.
+namespace bloodlust_core
+
+priv const QUEUE: u64 = 100
+
+@derive(std.Show, Copy)
+priv enum Step {
+    Resume(u64)
+    Pause(u64)
+    Restart(u64)
+    Enqueue(u64)
+    Dequeue(u64)
+    /// In front of all others.
+    First(u64)
+    /// All of it has come.
+    Complete(u64)
+    /// A person starts it, and the server wants it to come back later.
+    Refuse(u64)
+    StartQueue
+    StopQueue
+    /// The queue gets this many places.
+    Places(u32)
+    /// Enough for everybody who waits for another try.
+    Time
+}
+
+/// A world that stands still, and how it came to be.
+priv struct Hall {
+    w: World
+    path: Vec<Step>
+}
+
+priv fn address(id: u64) -> str { "https://a.org/$id.bin" }
+
+/// Everything that is under way ends, but no byte comes and no time passes.
+priv fn Hall.settle(mut h: Hall) { while h.w.step() {} }
+
+priv fn hall(count: u64) -> Hall {
+    let w = World.new(2)
+    for id in 1..count + 1 { w.web.insert(address(id), Served { size: 1_000 }) }
+    w.open()
+    w.frozen = true
+    let s = w.window.settings[0].clone()
+    s.downloads.at_once = 1
+    w.send(.SetSettings { value: s })
+    w.send(.SaveQueue { value: Queue { at_once: 1, ..w.window.queues[0].clone() } })
+    for id in 1..count + 1 { w.send(.Offer { value: Offer { start: .Later, ..one_link(address(id)) } }) }
+    let h = Hall { w, path: [] }
+    h.settle()
+    h
+}
+
+/// All that decides what can happen next. Numbers, times and bytes do not.
+priv fn Hall.sign(h: Hall) -> str {
+    let out = std.bytes.Bytes.new()
+    for id in h.w.e.list.order() {
+        let .Some(i) = h.w.e.list.view(id) else { continue }
+        out.push_str("$id ${i.view.status} ${i.view.queue} ${i.asked} ${i.held};")
+    }
+    for r in h.w.e.runs { out.push_str("${r.id} ${r.queue} ${r.phase};") }
+    let q = h.w.window.queues[0].clone()
+    out.push_str("${q.running} ${q.at_once}")
+    (out.view_of().to_str() ?? "").clone()
+}
+
+priv fn Hall.turns(h: Hall, count: u64, places: bool) -> Vec<Step> {
+    let out: Vec<Step> = [.StartQueue, .StopQueue, .Time]
+    if places {
+        out.push(.Places(1))
+        out.push(.Places(2))
+    }
+    for id in 1..count + 1 { out.append_copy([Step.Resume(id), .Pause(id), .Restart(id), .Enqueue(id), .Dequeue(id), .First(id), .Complete(id), .Refuse(id)]) }
+    out
+}
+
+priv fn Hall.take(mut h: Hall, turn: Step) {
+    h.path.push(turn)
+    match turn {
+        .Resume(id) => h.w.send(.Resume { ids: [id] })
+        .Pause(id) => h.w.send(.Pause { ids: [id] })
+        .Restart(id) => h.w.send(.Restart { ids: [id] })
+        .Enqueue(id) => h.w.send(.SetQueue { ids: [id], queue: .Some(QUEUE) })
+        .Dequeue(id) => h.w.send(.SetQueue { ids: [id], queue: .None })
+        .First(id) => {
+            let first = h.w.e.list.first
+            if first != id { h.w.send(.Reorder { ids: [id], before: .Some(first) }) }
+        }
+        .Complete(id) => while h.w.lane_of(id) is .Some(i) { h.w.flow_on(i) }
+        .Refuse(id) => {
+            let _ = h.w.web.modify(address(id)) { mut s => s.refuses = 503 }
+            h.w.send(.Restart { ids: [id] })
+            h.settle()
+            let _ = h.w.web.modify(address(id)) { mut s => s.refuses = 0 }
+        }
+        .StartQueue => h.w.send(.StartQueue { id: QUEUE })
+        .StopQueue => h.w.send(.StopQueue { id: QUEUE })
+        .Places(n) => h.w.send(.SaveQueue { value: Queue { at_once: n, ..h.w.window.queues[0].clone() } })
+        .Time => h.w.pass(100 * SECOND)
+    }
+    h.settle()
+}
+
+priv fn World.lane_of(w: World, id: u64) -> Option<u64> {
+    let run = w.e.runs[w.e.run_of(id)?].number
+    w.lanes.find_index { l => w.e.flows.get_cloned(l.flow) == .Some(run) }
+}
+
+/// Where a download waits: 0 outside of queues, or nowhere.
+priv fn World.waits_at(w: World, id: u64) -> Option<u64> {
+    let i = w.e.list.view(id)?
+    if !(i.view.status is .Waiting) || i.held { return .None }
+    .Some(if i.asked { 0 } else { i.view.queue ?? 0 })
+}
+
+/// What is wrong in this hall, or nothing. `before` had these runs, and this order.
+priv fn Hall.fault(h: Hall, before: Vec<u64>) -> str {
+    if !h.w.wrong.is_empty() { return h.w.wrong.clone() }
+    let q = h.w.window.queues[0].clone()
+    for (place, open, room) in [(0u64, true, 1u64), (QUEUE, q.running, q.at_once.to_u64())] {
+        let runs = [r.id for r in h.w.e.runs if r.queue == place]
+        let waits = [id for id in h.w.e.list.order() if h.w.waits_at(id) == .Some(place)]
+        if !open && !runs.is_empty() { return "one runs in a queue that stands still" }
+        if open && runs.len() < room && !waits.is_empty() { return "a place is free, and ${waits[0]} waits for it" }
+        if h.w.e.list.next_waiting(place) != (if waits.is_empty() { Option.None } else { .Some(waits[0]) }) { return "it does not know who is next" }
+        // Of those that have got a place now, none has overtaken another one.
+        for id in h.w.e.list.order() {
+            if waits.contains(id) { for late in runs { if !before.contains(late) && h.w.comes_after(late, id) { return "$late was before its turn" } } }
+        }
+    }
+    for id in h.w.e.list.order() {
+        let .Some(item) = h.w.e.list.view(id) else { continue }
+        let runs = h.w.e.runs.count { r => r.id == id }
+        // It runs where it belongs: in its queue, or outside when it has none or a person wants it now.
+        for r in h.w.e.runs { if r.id == id && r.queue != (if item.asked { 0u64 } else { item.view.queue ?? 0 }) { return "$id has a place in ${r.queue}" } }
+        if runs > 1 || (runs == 1) != (item.view.status is .Running) { return "$id is ${item.view.status} with $runs runs" }
+        if (item.view.status is .Retrying) != h.w.e.retries.contains((item.retry_due, id)) { return "$id is ${item.view.status}, and nobody will try again" }
+    }
+    if h.w.e.retries.len() != h.w.e.list.items.count({ i => i.view.status is .Retrying }) { return "it tries what nobody wants" }
+    ""
+}
+
+priv fn World.comes_after(w: World, a: u64, b: u64) -> bool {
+    let order = w.e.list.order()
+    (order.find_index({ id => id == a }) ?? 0) > (order.find_index({ id => id == b }) ?? 0)
+}
+
+/// Every hall that can be reached, by turns that `picks` lets through.
+priv fn walk(count: u64, places: bool, picks: Step -> bool from { picks }) -> u64 needs { std.test.Asserts } {
+    let known: Set<str> = Set.new()
+    let start = hall(count)
+    known.insert(start.sign())
+    let open: Vec<Hall> = [move start]
+    let at: u64 = 0
+    while at < open.len() {
+        for turn in open[at].turns(count, places) {
+            if !picks(turn) { continue }
+            let next = open[at].clone()
+            let before = [r.id for r in next.w.e.runs]
+            next.take(turn)
+            let fault = next.fault(before)
+            if !fault.is_empty() { std.test.fail_msg("${next.path}: $fault\n${next.sign()}") }
+            if known.insert(next.sign()) { open.push(move next) }
+        }
+        at += 1
+    }
+    known.len()
+}
+
+test "nobody waits beside a free place, runs in a queue that stands still, or is overtaken" {
+    // With every turn for two, and for three without those that only one has to do with.
+    let two = walk(2, true) { _ => true }
+    let three = walk(3, false) { turn => !(turn is .Restart(_) || turn is .Refuse(_) || turn is .Complete(_)) }
+    assert two > 300 && three > 1_000
+}
+
+test "one that is put into another queue waits for that one, though a person had started it" {
+    let h = hall(2)
+    // The place outside is taken, so the second one waits for it, by the wish of a person.
+    for turn in [Step.Resume(1), .Enqueue(2), .Resume(2)] { h.take(turn) }
+    assert h.w.waits_at(2) == .Some(0)
+    for turn in [Step.Dequeue(2), .Enqueue(2)] { h.take(turn) }
+    assert h.w.waits_at(2) == .Some(QUEUE)
+}

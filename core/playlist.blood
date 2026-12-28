@@ -1,0 +1,267 @@
+/// Playlists of streams (HLS, RFC 8216): which qualities there are, and the pieces of one of them.
+namespace bloodlust_core
+
+/// More pieces than a stream of a week has.
+priv const MOST_PIECES: u64 = 200_000
+
+/// One quality of a stream.
+@derive(std.Eq, std.Show)
+pub struct Variant {
+    pub url: str
+    /// "1080p · 5.2 Mbit/s"
+    pub label: str
+    pub bandwidth: u64
+    /// The sound comes in a stream of its own, which we do not put together.
+    pub silent: bool
+}
+
+@derive(std.Eq, std.Show)
+pub struct Piece {
+    pub url: str
+    pub from: u64
+    /// `None` for all that the address has.
+    pub until: Option<u64>
+    /// Which one of the keys, and the 32 hex digits to start with.
+    pub key: Option<u64>
+    pub iv: str
+    pub seconds: f64
+}
+
+@derive(std.Eq, std.Show)
+pub struct Pieces {
+    pub all: Vec<Piece>
+    /// Addresses of the keys.
+    pub keys: Vec<str>
+    /// The ending of the file that they make together.
+    pub ending: str
+}
+
+@derive(std.Eq, std.Show)
+pub enum Playlist {
+    /// Best first.
+    Variants(Vec<Variant>)
+    Pieces(Pieces)
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum NoPlaylist {
+    /// Something else, or nothing in it.
+    Odd
+    /// It is encrypted in a way that keeps everybody out who has no licence.
+    Protected
+    /// It has no end yet.
+    Live
+}
+
+pub fn is_playlist(media: str, url: str) -> bool {
+    let kind = media_of(media)
+    kind == "application/vnd.apple.mpegurl" || kind == "application/x-mpegurl" || kind == "audio/mpegurl" || kind == "audio/x-mpegurl"
+        || ending_of_url(url) == "m3u8"
+}
+
+/// The name of the file that a stream becomes. The ending is a guess until the pieces are known.
+pub fn stream_name(name: str) -> str {
+    let ending = ending_of(name)
+    if ending == "m3u8" || ending == "m3u" { return "${name[0..ending_at(name)]}.ts" }
+    if ending == "ts" || ending == "mp4" { name.clone() } else { "$name.ts" }
+}
+
+/// `url` is where `text` came from: what is inside may be relative to it.
+pub fn read_playlist(text: str, url: str) -> Playlist fails { NoPlaylist } {
+    let bare: str = std.text.strip_prefix(text, "\u{feff}") ?? text
+    if !bare.trim().starts_with("#EXTM3U") { fail .Odd }
+    let lines = [l.trim().clone() for l in bare.split("\n") if !l.trim().is_empty()]
+    if lines.any({ l => l.starts_with("#EXT-X-STREAM-INF:") }) { return .Variants(read_variants(lines, url)?) }
+    .Pieces(read_pieces(lines, url)?)
+}
+
+/// The value of an attribute, without its quotes. `line` is what comes after the first colon.
+pub fn attribute(line: str, name: str) -> Option<str> {
+    let at: u64 = 0
+    while at < line.len() {
+        let equals = std.text.find_byte_in(line, at, line.len(), '=')
+        if equals == line.len() { return .None }
+        let quoted = equals + 1 < line.len() && line.byte(equals + 1) == '"'
+        let from = if quoted { equals + 2 } else { equals + 1 }
+        let end = std.text.find_byte_in(line, std.num.min(from, line.len()), line.len(), if quoted { '"' } else { ',' })
+        if line[at..equals].trim() == name { return .Some(line[std.num.min(from, end)..end].trim().clone()) }
+        at = std.text.find_byte_in(line, end, line.len(), ',') + 1
+    }
+    .None
+}
+
+priv fn after_colon(line: str) -> str {
+    let at = std.text.find_byte_in(line, 0, line.len(), ':')
+    if at == line.len() { "" } else { line[at + 1..].clone() }
+}
+
+/// An address in a playlist. Only the web is asked, whatever it says.
+priv fn resolve(base: str, other: str) -> str fails { NoPlaylist } {
+    let full = try { std.url.parse(base)?.resolve(other)?.href() } catch { std.Malformed { .. } => fail .Odd }
+    if !full.starts_with("http://") && !full.starts_with("https://") { fail .Odd }
+    full
+}
+
+priv fn read_variants(lines: Vec<str>, base: str) -> Vec<Variant> fails { NoPlaylist } {
+    // Sound groups that are somewhere else.
+    let apart: Set<str> = Set.new()
+    for l in lines {
+        if !l.starts_with("#EXT-X-MEDIA:") { continue }
+        let a = after_colon(l)
+        if attribute(a, "TYPE") == .Some("AUDIO") && attribute(a, "URI") is .Some(_) { apart.insert(attribute(a, "GROUP-ID") ?? "") }
+    }
+    let out: Vec<Variant> = []
+    let codecs: Vec<str> = []
+    let next: Option<str> = .None
+    for l in lines {
+        if l.starts_with("#EXT-X-STREAM-INF:") {
+            next = .Some(after_colon(l))
+            continue
+        }
+        if l.starts_with("#") { continue }
+        let .Some(a) = std.mem.replace(mut next, .None) else { continue }
+        let bandwidth = std.num.parse_u64(attribute(a, "AVERAGE-BANDWIDTH") ?? attribute(a, "BANDWIDTH") ?? "0") catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        let silent = if attribute(a, "AUDIO") is .Some(group) { apart.contains(group) } else { false }
+        let url = resolve(base, l)?
+        if out.any({ v => v.url == url }) { continue }
+        out.push(Variant { url, label: label_of(a, bandwidth, silent), bandwidth, silent })
+        codecs.push(codec_of(attribute(a, "CODECS") ?? ""))
+    }
+    if out.is_empty() { fail .Odd }
+    tell_apart(mut out) { i, _ => codecs[i].clone() }
+    let rates = [v.bandwidth for v in out]
+    tell_apart(mut out) { i, _ => " · ${rates[i]} bit/s" }
+    tell_apart(mut out) { _, nth => " · $nth" }
+    out.sort_by { a, b =>
+        if a.silent != b.silent { if b.silent { .Less } else { .Greater } } else { b.bandwidth.cmp(a.bandwidth) }
+    }
+    out
+}
+
+/// Adds `more` to each label that several have: a person has to see which is which, and after a new
+/// start the quality is found again by its label. `more` hears which variant it is, and how many of
+/// its label there were up to it.
+priv fn tell_apart(mut all: Vec<Variant>, more: |u64, u64| -> str from { more }) {
+    let count: Map<str, u64> = Map.new()
+    for v in all { count.insert(v.label.clone(), (count.get_cloned(v.label) ?? 0) + 1) }
+    let nth: Map<str, u64> = Map.new()
+    for i in 0..all.len() {
+        let label = all[i].label.clone()
+        if count.get_cloned(label) == .Some(1u64) { continue }
+        let n = (nth.get_cloned(label) ?? 0) + 1
+        nth.insert(label.clone(), n)
+        all[i].label = "$label${more(i, n)}"
+    }
+}
+
+/// How the picture is packed, as far as it has a name.
+priv fn codec_of(codecs: str) -> str {
+    for (mark, name) in [("avc", "H.264"), ("hvc", "HEVC"), ("hev", "HEVC"), ("av01", "AV1"), ("vp09", "VP9")] { if codecs.contains(mark) { return " · $name" } }
+    ""
+}
+
+priv fn label_of(a: str, bandwidth: u64, silent: bool) -> str {
+    let size = attribute(a, "RESOLUTION") ?? ""
+    let codecs = attribute(a, "CODECS") ?? ""
+    let picture = if find_text(size, "x", 0) is .Some(at) {
+        "${size[at + 1..]}p"
+    } else if !codecs.is_empty() && !codecs.contains("avc") && !codecs.contains("hvc") && !codecs.contains("hev") && !codecs.contains("av01") && !codecs.contains("vp") {
+        "Sound only"
+    } else {
+        "Video"
+    }
+    let speed = if bandwidth == 0 { "" } else if bandwidth < 1_000_000 { " · ${bandwidth / 1000} kbit/s" } else {
+        " · ${std.text.fmt_f64_fixed(bandwidth.to_f64() / 1_000_000.0, 1)} Mbit/s"
+    }
+    "$picture$speed${if silent { " · without sound" } else { "" }}"
+}
+
+/// What the lines before a piece have said about it.
+priv struct Pending {
+    key: Option<u64> = .None
+    /// As it is written, or empty for the number of the piece.
+    iv: str = ""
+    seconds: f64 = 0.0
+    range: Option<(u64, u64)> = .None
+    number: u64 = 0
+}
+
+priv fn read_pieces(lines: Vec<str>, base: str) -> Pieces fails { NoPlaylist } {
+    let out = Pieces { all: [], keys: [], ending: "ts" }
+    let p = Pending {}
+    let ended = false
+    // Where the last range ended, for one that does not say where it starts.
+    let last_end: u64 = 0
+    for l in lines {
+        if !l.starts_with("#") {
+            let url = resolve(base, l)?
+            if out.all.is_empty() && is_sound_piece(url) { out.ending = ending_of_url(url) }
+            out.add(url, p)?
+            p.number += 1
+            p.seconds = 0.0
+            p.range = .None
+            continue
+        }
+        let rest = after_colon(l)
+        if l.starts_with("#EXTINF:") {
+            p.seconds = std.num.parse_f64(rest.split(",")[0].trim()) catch { std.Malformed { .. } => 0.0 }
+        } else if l.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+            p.number = std.num.parse_u64(rest.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => fail .Odd }
+        } else if l.starts_with("#EXT-X-BYTERANGE:") {
+            let range = read_range_of(rest, last_end)?
+            last_end = range.1
+            p.range = .Some(range)
+        } else if l.starts_with("#EXT-X-KEY:") {
+            out.read_key(rest, base, mut p)?
+        } else if l.starts_with("#EXT-X-MAP:") {
+            out.ending = "mp4"
+            let url = resolve(base, attribute(rest, "URI") ?? "")?
+            let range: Option<(u64, u64)> = if attribute(rest, "BYTERANGE") is .Some(r) { .Some(read_range_of(r, 0)?) } else { .None }
+            out.add(url, Pending { range, seconds: 0.0, ..p.clone() })?
+        } else if l == "#EXT-X-ENDLIST" || l == "#EXT-X-PLAYLIST-TYPE:VOD" {
+            ended = true
+        }
+    }
+    if out.all.is_empty() { fail .Odd }
+    if !ended { fail .Live }
+    out
+}
+
+/// Radio is often sent as plain sound files, one after the other.
+priv fn is_sound_piece(url: str) -> bool {
+    let ending = ending_of_url(url)
+    ending == "aac" || ending == "mp3"
+}
+
+priv fn Pieces.add(mut out: Pieces, url: str, p: Pending) fails { NoPlaylist } {
+    if out.all.len() == MOST_PIECES { fail .Odd }
+    let iv = if p.key is .None { "" } else if p.iv.is_empty() { std.text.fmt_hex_u64(p.number, 32) } else { p.iv.clone() }
+    let from: u64 = if p.range is .Some(r) { r.0 } else { 0 }
+    let until: Option<u64> = if p.range is .Some(r) { .Some(r.1) } else { .None }
+    out.all.push(Piece { url: url.clone(), from, until, key: p.key, iv, seconds: p.seconds })
+}
+
+priv fn Pieces.read_key(mut out: Pieces, a: str, base: str, mut p: Pending) fails { NoPlaylist } {
+    let method = attribute(a, "METHOD") ?? ""
+    p.iv = ""
+    p.key = .None
+    if method == "NONE" { return }
+    if method != "AES-128" || (attribute(a, "KEYFORMAT") ?? "identity") != "identity" { fail .Protected }
+    let url = resolve(base, attribute(a, "URI") ?? "")?
+    p.key = .Some(out.keys.find_index({ k => k == url }) ?? out.keys.len())
+    if p.key == .Some(out.keys.len()) { out.keys.push(url) }
+    let iv = std.text.ascii_lower_str(attribute(a, "IV") ?? "")
+    if iv.is_empty() { return }
+    let digits: str = std.text.strip_prefix(iv, "0x") ?? iv
+    if digits.len() > 32 || !std.enc.is_lower_hex(digits) { fail .Odd }
+    p.iv = "${"0".repeat(32 - digits.len())}$digits"
+}
+
+/// "1000@500", or "1000" for what comes after the last one.
+priv fn read_range_of(text: str, last_end: u64) -> (u64, u64) fails { NoPlaylist } {
+    let parts = text.trim().split("@")
+    let length = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => fail .Odd }
+    let from = if parts.len() == 2 { std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => fail .Odd } } else { last_end }
+    if length == 0 { fail .Odd }
+    (from, from.checked_add(length) catch { std.Overflow { .. } => fail .Odd })
+}

@@ -1,0 +1,358 @@
+/// What the window and the core say to each other. One message is one line of JSON.
+/// `crates/bloodlust-link/src/protocol.rs` declares the same types; the lines in `core/fixtures` hold
+/// both sides to one shape. The parts have files of their own: `protocol_list.blood`,
+/// `protocol_settings.blood` and `protocol_veins.blood`.
+///
+/// Sizes and places in files are bytes, times are milliseconds since 1970 in UTC, speeds are bytes
+/// a second. A range has its first byte and the byte after its last.
+namespace bloodlust_core
+
+/// From the window to the core.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum Msg {
+    /// Always first: where the core may write, and what it runs on.
+    Hello {
+        @std.Json(flatten: true)
+        value: Hello
+    }
+
+    /// Links that came from somewhere. Answered with a `Draft`, or, when `quiet`, added at once.
+    Offer {
+        @std.Json(flatten: true)
+        value: Offer
+    }
+    /// Something in the open draft was changed.
+    EditDraft(DraftEdit)
+    /// Add what is chosen in the draft, and close it.
+    AcceptDraft { start: Start }
+    CloseDraft
+
+    /// Start or go on, also after a failure.
+    Resume { ids: Vec<u64> }
+    Pause { ids: Vec<u64> }
+    ResumeAll
+    PauseAll
+    /// From the first byte, over what is there.
+    Restart { ids: Vec<u64> }
+    /// Take them off the list. With `files`, what they wrote goes to the trash. Without, finished files
+    /// stay, and unfinished ones are thrown away as soon as there is no way back.
+    Remove { ids: Vec<u64>, files: bool }
+    /// Bring back what the last `Remove` took off the list. Files are not brought back.
+    UndoRemove
+    /// Take every finished one off the list. The files stay.
+    ClearFinished
+    /// Change one download.
+    EditDownload { id: u64, change: DownloadChange }
+    /// Put them into this queue, or into none.
+    SetQueue { ids: Vec<u64>, queue: Option<u64> }
+    SetCategory { ids: Vec<u64>, category: Option<u64> }
+    /// Move them in front of another one, or to the end. The order is the order of starting.
+    Reorder { ids: Vec<u64>, before: Option<u64> }
+    /// Work out the checksum of a finished file.
+    Verify {
+        id: u64
+        algorithm: Algorithm
+        /// What it should be, or empty to only work it out.
+        expected: str
+    }
+    /// See again which finished files are still there.
+    LookForFiles
+    /// The download whose `Detail` the window shows, or none.
+    Watch { id: Option<u64> }
+
+    /// Add it when its id is 0, change it otherwise.
+    SaveQueue {
+        @std.Json(flatten: true)
+        value: Queue
+    }
+    /// Its downloads stay in the list, in no queue.
+    RemoveQueue { id: u64 }
+    StartQueue { id: u64 }
+    StopQueue { id: u64 }
+    SaveCategory {
+        @std.Json(flatten: true)
+        value: Category
+    }
+    RemoveCategory { id: u64 }
+    ResetCategories
+    SaveSite {
+        @std.Json(flatten: true)
+        value: Site
+    }
+    RemoveSite { id: u64 }
+
+    SetSettings {
+        @std.Json(flatten: true)
+        value: Settings
+    }
+    /// One group back to its defaults.
+    ResetSettings { part: SettingsPart }
+    /// Leave the computer on after all. Answers `Countdown`.
+    CancelAfter
+    /// Do at once what is counted down to. Without a countdown nothing happens.
+    AfterNow
+
+    /// Ask whether there is a newer version.
+    CheckUpdate
+
+    /// The answer to `Host`, once for each.
+    Host { id: u64, reply: HostReply }
+    /// What the veins report. These may come many times a second.
+    Vein(VeinReport)
+    /// Write everything that is not written yet and leave. The end of input means the same, but then
+    /// nobody can answer any more. The core closes the open files first and waits at most two
+    /// seconds for `Closed`, so orders and reports go on until its output ends.
+    Quit
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Hello {
+    pub app_version: str
+    /// The folder where the core keeps its files.
+    pub data_dir: str
+    /// The system's download folder.
+    pub download_dir: str
+    /// `linux`, `macos` or `windows`.
+    pub os: str
+    /// Minutes east of UTC now, for the schedules of queues.
+    pub utc_offset: i32
+}
+
+/// Where links came from.
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum Via {
+    Window
+    Browser
+    Clipboard
+    Drop
+    Command
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Offer {
+    pub via: Via
+    /// Any text. Links are found in it, and patterns such as `part[01-20].rar` are spelled out.
+    pub text: str
+    /// Links that are known to be links, with what the browser knows about them.
+    pub links: Vec<Link>
+    /// Add them without a question, with the defaults for whatever is empty here.
+    pub quiet: bool
+    pub folder: Option<str>
+    pub queue: Option<u64>
+    /// Only with `quiet`.
+    pub start: Start
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Link {
+    pub url: str
+    /// What the source calls the file, or empty.
+    pub name: str
+    /// The page the link was on, or empty.
+    pub page: str
+    /// Sent with every request for it: cookies, for example.
+    pub headers: Vec<Header>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum Start {
+    /// As soon as there is a free place.
+    Now
+    /// Only when a person says so.
+    Later
+}
+
+/// The items a change is about are named by `DraftItem.key`.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum DraftEdit {
+    /// The text of the link field. The items are made from it again.
+    Text(str)
+    Choose { key: u32, on: bool }
+    ChooseAll(bool)
+    Name { key: u32, name: str }
+    /// One of `DraftItem.variants`.
+    Variant { key: u32, variant: u32 }
+    /// Where all of them go. `None` lets the categories decide.
+    Folder(Option<str>)
+    Queue(Option<u64>)
+    Category(Option<u64>)
+    /// For all of them, as `DownloadChange` has it.
+    Connections(u32)
+    Limit(u64)
+    Login { user: str, password: str }
+    /// Only with one item. As `DownloadChange` has it.
+    Checksum(str)
+    /// What to do with the items that are in the list already or whose file is there.
+    Duplicates(Duplicates)
+    /// Ask the servers again about those that failed.
+    LookAgain
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum Duplicates {
+    /// Keep both, with a number after the name of the new one.
+    Number
+    /// Write over the file and take the old download off the list.
+    Replace
+    /// Give the link to the download that is there, which goes on with it.
+    Refresh
+    Skip
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum DownloadChange {
+    /// Also of the file, when it is finished.
+    Name(str)
+    /// Also moves what is there. Only while it does not run.
+    Folder(str)
+    /// A new link for the same file. What is there is kept when the server has the same file.
+    Url(str)
+    Page(str)
+    Headers(Vec<Header>)
+    Login { user: str, password: str }
+    /// 0 for the number in the settings.
+    Connections(u32)
+    /// 0 for none.
+    Limit(u64)
+    /// Checked when it is finished. The length says which one it is. Empty for none.
+    Checksum(str)
+}
+
+/// From the core to the window. Those that name a section replace it whole.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum Event {
+    /// The answer to `hello`, followed by every section once.
+    Ready { version: str }
+    /// Downloads that are new or changed, and the ids of those that are gone. Both change the order
+    /// by themselves: first the gone ones leave it, then each one of `changed` that is not in it
+    /// yet is put at its end, as they come. No id is ever in the order twice. After the order 3, 7,
+    /// with 7, 9 and 8 in `changed` and 3 in `gone`, it is 7, 9, 8. The fixtures have this case.
+    Downloads { changed: Vec<Download>, gone: Vec<u64> }
+    /// Ids in the order of starting, each once. Sent only when it is not what
+    /// `Downloads` has made of the order before.
+    Order(Vec<u64>)
+    /// What moved. Five times a second while something runs, and once more when nothing does.
+    Pulse {
+        @std.Json(flatten: true)
+        value: Pulse
+    }
+    /// The download that is watched, as often as `Pulse`.
+    Detail {
+        @std.Json(flatten: true)
+        value: Detail
+    }
+    /// What is about to be added, or nothing.
+    Draft(Option<Draft>)
+    Queues(Vec<Queue>)
+    Categories(Vec<Category>)
+    Sites(Vec<Site>)
+    Settings {
+        @std.Json(flatten: true)
+        value: Settings
+    }
+    Notice {
+        @std.Json(flatten: true)
+        value: Notice
+    }
+    /// Something that a person may want to hear of outside the window.
+    Omen(Omen)
+    /// The computer is about to be left. `None` when it stays on after all.
+    Countdown(Option<Countdown>)
+    Update {
+        @std.Json(flatten: true)
+        value: Update
+    }
+    /// Something only the window can do. It answers with `Host` under the same id.
+    Host { id: u64, call: HostCall }
+    /// Work for the veins, which report with `Vein`.
+    Vein(VeinOrder)
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum Tone {
+    Info
+    Good
+    Bad
+}
+
+/// Something to say once.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Notice {
+    pub tone: Tone
+    pub message: str
+    /// What helps, or empty.
+    pub hint: str
+    pub action: NoticeAction
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum NoticeAction {
+    None
+    /// `UndoRemove` works now.
+    UndoRemove
+    /// Show this download.
+    Show { id: u64 }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum Omen {
+    Finished { id: u64, name: str }
+    Failed { id: u64, name: str, title: str }
+    QueueDone { id: u64, name: str }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Countdown {
+    pub after: After
+    /// When it happens.
+    pub at: i64
+    /// "Everything is downloaded."
+    pub reason: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Update {
+    pub state: UpdateState
+    /// The version that is there, or empty.
+    pub version: str
+    /// What is new in it.
+    pub notes: str
+    /// Where a person gets it.
+    pub page: str
+    pub problem: str
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum UpdateState {
+    Unknown
+    Checking
+    /// This is the newest.
+    Newest
+    /// There is a newer one.
+    Available
+    Failed
+}

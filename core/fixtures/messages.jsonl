@@ -1,0 +1,120 @@
+{"hello":{"appVersion":"1.0.0","dataDir":"/home/ana/.local/share/bloodlust","downloadDir":"/home/ana/Música","os":"linux","utcOffset":-210}}
+{"hello":{"appVersion":"1.0.0","dataDir":"C:\\Users\\Ana\\AppData\\Local\\BloodLust","downloadDir":"C:\\Users\\Ana\\Downloads","os":"windows","utcOffset":60}}
+{"hello":{"appVersion":"1.0.0","dataDir":"/Users/ana/Library/Application Support/BloodLust","downloadDir":"/Users/ana/Downloads","os":"macos","utcOffset":0}}
+{"offer":{"via":"window","text":"see https://example.org/part[01-03].rar\nand «b»","links":[],"quiet":false,"folder":null,"queue":null,"start":"now"}}
+{"offer":{"via":"browser","text":"","links":[{"url":"https://example.org/a%20b.zip","name":"","page":"https://example.org/","headers":[{"name":"Cookie","value":"a=1; b=\"2\""}]}],"quiet":true,"folder":"/srv/in","queue":2,"start":"later"}}
+{"offer":{"via":"clipboard","text":"see https://example.org/part[01-03].rar\nand «b»","links":[],"quiet":false,"folder":null,"queue":null,"start":"now"}}
+{"offer":{"via":"drop","text":"see https://example.org/part[01-03].rar\nand «b»","links":[],"quiet":false,"folder":null,"queue":null,"start":"now"}}
+{"offer":{"via":"command","text":"see https://example.org/part[01-03].rar\nand «b»","links":[],"quiet":false,"folder":null,"queue":null,"start":"now"}}
+{"editDraft":{"text":"https://example.org/{a,b}.iso"}}
+{"editDraft":{"choose":{"key":3,"on":false}}}
+{"editDraft":{"chooseAll":true}}
+{"editDraft":{"name":{"key":3,"name":"A \"name\" 😀"}}}
+{"editDraft":{"variant":{"key":0,"variant":2}}}
+{"editDraft":{"folder":"/srv/in"}}
+{"editDraft":{"folder":null}}
+{"editDraft":{"queue":2}}
+{"editDraft":{"queue":null}}
+{"editDraft":{"category":1}}
+{"editDraft":{"category":null}}
+{"editDraft":{"connections":16}}
+{"editDraft":{"limit":2000000}}
+{"editDraft":{"login":{"user":"ana","password":"s3cret"}}}
+{"editDraft":{"checksum":"ab12"}}
+{"editDraft":{"duplicates":"number"}}
+{"editDraft":{"duplicates":"replace"}}
+{"editDraft":{"duplicates":"refresh"}}
+{"editDraft":{"duplicates":"skip"}}
+{"editDraft":"lookAgain"}
+{"acceptDraft":{"start":"now"}}
+{"acceptDraft":{"start":"later"}}
+"closeDraft"
+{"resume":{"ids":[1,2]}}
+{"pause":{"ids":[]}}
+"resumeAll"
+"pauseAll"
+{"restart":{"ids":[18446744073709551615]}}
+{"remove":{"ids":[1],"files":true}}
+"undoRemove"
+"clearFinished"
+{"editDownload":{"id":7,"change":{"name":"b.zip"}}}
+{"editDownload":{"id":7,"change":{"folder":"D:\\in"}}}
+{"editDownload":{"id":7,"change":{"url":"https://example.org/new"}}}
+{"editDownload":{"id":7,"change":{"page":""}}}
+{"editDownload":{"id":7,"change":{"headers":[{"name":"Cookie","value":"a=1; b=\"2\""}]}}}
+{"editDownload":{"id":7,"change":{"login":{"user":"","password":""}}}}
+{"editDownload":{"id":7,"change":{"connections":0}}}
+{"editDownload":{"id":7,"change":{"limit":0}}}
+{"editDownload":{"id":7,"change":{"checksum":"ab12"}}}
+{"setQueue":{"ids":[1,2],"queue":2}}
+{"setQueue":{"ids":[1],"queue":null}}
+{"setCategory":{"ids":[1],"category":1}}
+{"setCategory":{"ids":[1],"category":null}}
+{"reorder":{"ids":[3,1],"before":2}}
+{"reorder":{"ids":[3],"before":null}}
+{"verify":{"id":1,"algorithm":"md5","expected":""}}
+{"verify":{"id":1,"algorithm":"sha1","expected":""}}
+{"verify":{"id":1,"algorithm":"sha256","expected":""}}
+{"verify":{"id":1,"algorithm":"sha512","expected":"ab12"}}
+"lookForFiles"
+{"watch":{"id":1}}
+{"watch":{"id":null}}
+{"saveQueue":{"id":2,"name":"Night","atOnce":2,"running":false,"schedule":{"on":true,"days":[true,true,true,true,true,false,false],"from":1380,"until":420},"stopWhenEmpty":true,"limit":0,"after":"nothing"}}
+{"saveQueue":{"id":0,"name":"Night","atOnce":2,"running":false,"schedule":{"on":false,"days":[true,true,true,true,true,false,false],"from":1380,"until":null},"stopWhenEmpty":true,"limit":0,"after":"quit"}}
+{"saveQueue":{"id":0,"name":"Night","atOnce":2,"running":false,"schedule":{"on":false,"days":[true,true,true,true,true,false,false],"from":1380,"until":null},"stopWhenEmpty":true,"limit":0,"after":"sleep"}}
+{"saveQueue":{"id":0,"name":"Night","atOnce":2,"running":false,"schedule":{"on":false,"days":[true,true,true,true,true,false,false],"from":1380,"until":null},"stopWhenEmpty":true,"limit":0,"after":"shutDown"}}
+{"removeQueue":{"id":2}}
+{"startQueue":{"id":2}}
+{"stopQueue":{"id":2}}
+{"saveCategory":{"id":1,"name":"Archives","sign":"coffin","folder":"","extensions":["zip","tar.gz"],"sites":[]}}
+{"removeCategory":{"id":1}}
+"resetCategories"
+{"saveSite":{"id":4,"host":"example.org","connections":2,"limit":1048576,"userAgent":"","user":"ana","password":"s3cret","hasPassword":false}}
+{"removeSite":{"id":4}}
+{"setSettings":{"look":{"theme":"sanguine","list":"blades","scale":100,"motion":"full","plainWords":false,"decimalUnits":true,"bits":false,"sounds":true,"detail":true,"columns":["name","size"],"ownPointer":true},"downloads":{"folder":"/home/ana/Downloads","atOnce":3,"connections":8,"smallestPart":1048576,"retries":5,"limit":0,"limited":false,"allocate":"sparse","partEnding":true,"serverDate":false,"sortIntoCategories":true,"forgetMissing":false,"after":"nothing"},"network":{"userAgent":"","proxy":{"mode":"system","address":"","user":"","password":"","hasPassword":false,"except":["localhost"]},"patience":30,"trustAll":false},"browser":{"on":true,"port":17866,"key":"00ff","quiet":false},"system":{"tray":true,"startWithSystem":false,"notifyFinished":true,"notifyFailed":true,"watchClipboard":false,"keepAwake":true,"checkUpdates":true}}}
+{"setSettings":{"look":{"theme":"sanguine","list":"blades","scale":100,"motion":"full","plainWords":false,"decimalUnits":true,"bits":false,"sounds":true,"detail":true,"columns":["name","size"],"ownPointer":true},"downloads":{"folder":"/home/ana/Downloads","atOnce":3,"connections":8,"smallestPart":1048576,"retries":5,"limit":0,"limited":false,"allocate":"none","partEnding":true,"serverDate":false,"sortIntoCategories":true,"forgetMissing":false,"after":"nothing"},"network":{"userAgent":"","proxy":{"mode":"system","address":"","user":"","password":"","hasPassword":false,"except":["localhost"]},"patience":30,"trustAll":false},"browser":{"on":true,"port":17866,"key":"00ff","quiet":false},"system":{"tray":true,"startWithSystem":false,"notifyFinished":true,"notifyFailed":true,"watchClipboard":false,"keepAwake":true,"checkUpdates":true}}}
+{"setSettings":{"look":{"theme":"sanguine","list":"blades","scale":100,"motion":"full","plainWords":false,"decimalUnits":true,"bits":false,"sounds":true,"detail":true,"columns":["name","size"],"ownPointer":true},"downloads":{"folder":"/home/ana/Downloads","atOnce":3,"connections":8,"smallestPart":1048576,"retries":5,"limit":0,"limited":false,"allocate":"full","partEnding":true,"serverDate":false,"sortIntoCategories":true,"forgetMissing":false,"after":"nothing"},"network":{"userAgent":"","proxy":{"mode":"system","address":"","user":"","password":"","hasPassword":false,"except":["localhost"]},"patience":30,"trustAll":false},"browser":{"on":true,"port":17866,"key":"00ff","quiet":false},"system":{"tray":true,"startWithSystem":false,"notifyFinished":true,"notifyFailed":true,"watchClipboard":false,"keepAwake":true,"checkUpdates":true}}}
+{"setSettings":{"look":{"theme":"sanguine","list":"blades","scale":100,"motion":"full","plainWords":false,"decimalUnits":true,"bits":false,"sounds":true,"detail":true,"columns":["name","size"],"ownPointer":true},"downloads":{"folder":"/home/ana/Downloads","atOnce":3,"connections":8,"smallestPart":1048576,"retries":5,"limit":0,"limited":false,"allocate":"sparse","partEnding":true,"serverDate":false,"sortIntoCategories":true,"forgetMissing":false,"after":"nothing"},"network":{"userAgent":"","proxy":{"mode":"none","address":"","user":"","password":"","hasPassword":false,"except":["localhost"]},"patience":30,"trustAll":false},"browser":{"on":true,"port":17866,"key":"00ff","quiet":false},"system":{"tray":true,"startWithSystem":false,"notifyFinished":true,"notifyFailed":true,"watchClipboard":false,"keepAwake":true,"checkUpdates":true}}}
+{"setSettings":{"look":{"theme":"sanguine","list":"blades","scale":100,"motion":"full","plainWords":false,"decimalUnits":true,"bits":false,"sounds":true,"detail":true,"columns":["name","size"],"ownPointer":true},"downloads":{"folder":"/home/ana/Downloads","atOnce":3,"connections":8,"smallestPart":1048576,"retries":5,"limit":0,"limited":false,"allocate":"sparse","partEnding":true,"serverDate":false,"sortIntoCategories":true,"forgetMissing":false,"after":"nothing"},"network":{"userAgent":"","proxy":{"mode":"manual","address":"","user":"","password":"","hasPassword":false,"except":["localhost"]},"patience":30,"trustAll":false},"browser":{"on":true,"port":17866,"key":"00ff","quiet":false},"system":{"tray":true,"startWithSystem":false,"notifyFinished":true,"notifyFailed":true,"watchClipboard":false,"keepAwake":true,"checkUpdates":true}}}
+{"resetSettings":{"part":"look"}}
+{"resetSettings":{"part":"downloads"}}
+{"resetSettings":{"part":"network"}}
+{"resetSettings":{"part":"browser"}}
+{"resetSettings":{"part":"system"}}
+"cancelAfter"
+"afterNow"
+"checkUpdate"
+{"host":{"id":9,"reply":"done"}}
+{"host":{"id":9,"reply":{"answer":{"status":206,"url":"https://cdn.example.org/a.zip","size":1048576,"ranges":true,"etag":"\"5e1-a\"","modified":"Tue, 01 Dec 2026 08:00:00 GMT","media":"application/zip","disposition":"attachment; filename=\"a.zip\"","retryAfter":0}}}}
+{"host":{"id":9,"reply":{"text":{"answer":{"status":206,"url":"https://cdn.example.org/a.zip","size":1048576,"ranges":true,"etag":"\"5e1-a\"","modified":"Tue, 01 Dec 2026 08:00:00 GMT","media":"application/zip","disposition":"attachment; filename=\"a.zip\"","retryAfter":0},"body":"#EXTM3U\n"}}}}
+{"host":{"id":9,"reply":{"bytes":{"answer":{"status":206,"url":"https://cdn.example.org/a.zip","size":1048576,"ranges":true,"etag":"\"5e1-a\"","modified":"Tue, 01 Dec 2026 08:00:00 GMT","media":"application/zip","disposition":"attachment; filename=\"a.zip\"","retryAfter":0},"hex":"000102030405060708090a0b0c0d0eff"}}}}
+{"host":{"id":9,"reply":{"space":{"free":123456789012}}}}
+{"host":{"id":9,"reply":{"secret":{"secret":""}}}}
+{"host":{"id":9,"reply":{"failed":{"kind":"unable","detail":"no trash here","answer":null}}}}
+{"vein":{"opened":{"flow":1,"length":0}}}
+{"vein":{"broken":{"flow":1,"trouble":{"kind":"diskFull","detail":"ENOSPC","answer":null}}}}
+{"vein":{"began":{"flow":1,"lane":2,"answer":{"status":206,"url":"https://cdn.example.org/a.zip","size":1048576,"ranges":true,"etag":"\"5e1-a\"","modified":"Tue, 01 Dec 2026 08:00:00 GMT","media":"application/zip","disposition":"attachment; filename=\"a.zip\"","retryAfter":0}}}}
+{"vein":{"moved":[{"flow":1,"lane":2,"at":65536},{"flow":1,"lane":3,"at":0}]}}
+{"vein":{"kept":[{"flow":1,"lane":2,"at":65536},{"flow":1,"lane":3,"at":0}]}}
+{"vein":{"trimmed":{"flow":1,"lane":2,"until":131072}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":4096,"end":"full"}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":4096,"end":"halted"}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":4096,"end":{"failed":{"kind":"status","detail":"","answer":{"status":503,"url":"https://example.org/a","size":null,"ranges":false,"etag":"","modified":"","media":"","disposition":"","retryAfter":120}}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"address","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"name","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"refused","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"cut","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"silence","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"certificate","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"noTrust","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"proxy","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"status","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"changed","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"redirect","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"large","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"diskFull","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"denied","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"disk","detail":"","answer":null}}}}}
+{"vein":{"ended":{"flow":1,"lane":2,"at":0,"end":{"failed":{"kind":"unable","detail":"","answer":null}}}}}
+{"vein":{"closed":{"flow":1}}}
+"quit"

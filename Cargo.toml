@@ -1,0 +1,138 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+default-members = ["crates/bloodlust"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-only"
+repository = "https://github.com/yappologistic/BloodLust"
+publish = false
+
+[workspace.dependencies]
+bloodlust-art = { path = "crates/bloodlust-art" }
+bloodlust-host = { path = "crates/bloodlust-host" }
+bloodlust-link = { path = "crates/bloodlust-link" }
+
+# The rev of Rune and the list of its parts are in crates/rune/Cargo.toml.
+rune = { path = "crates/rune" }
+# Small parts of the same rev that Rune itself is built from and does not hand on.
+rune-dbus = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-deflate = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-url = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+
+# The network. tokio waits for the connections, rustls checks against the certificates the system
+# trusts, so a proxy or a virus scanner that signs its own works as it does in the browser. ring is
+# the smaller of its two providers.
+tokio = { version = "1.55", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = { version = "0.7", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# The heads of answers and requests, and the dates in them.
+httparse = { version = "1", default-features = false, features = ["std"] }
+httpdate = "1"
+# Pieces of streams.
+aes = { version = "0.8", default-features = false }
+# Calls into the system.
+libc = { version = "0.2", default-features = false }
+windows-sys = { version = "0.61", default-features = false }
+# Certificates for the test server.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+# Connections that the test server breaks as a bad line does.
+socket2 = "0.6"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Pedantic lints that cost more than they give here.
+must_use_candidate = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+struct_excessive_bools = "allow"
+# Restriction lints we opt into.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "warn"
+string_slice = "warn"
+mem_forget = "deny"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+redundant_clone = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.package.bloodlust-art]
+opt-level = 2
+
+# A debug check in Rune's fast repaint fires on any page with a virtual list, where a release
+# build only paints the list once more. Look again when the pinned rev changes.
+[profile.dev.package.rune-runtime-paint]
+opt-level = 2
+debug = false
+debug-assertions = false
+
+# Most of the program is the framework, so size is won everywhere but where a frame is made and
+# where the bytes of a download go through.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release.package.rune-layout]
+opt-level = "s"
+
+[profile.release.package.rune-render-core]
+opt-level = "s"
+
+[profile.release.package.rune-runtime-paint]
+opt-level = "s"
+
+[profile.release.package.rune-text]
+opt-level = "s"
+
+[profile.release.package.rune-text-raster]
+opt-level = 3
+
+[profile.release.package.bloodlust-art]
+opt-level = 3
+
+[profile.release.package.bloodlust-host]
+opt-level = 3
+
+[profile.release.package.rustls]
+opt-level = 3
+
+[profile.release.package.tokio]
+opt-level = 3
+
+[profile.release.package.tokio-rustls]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3

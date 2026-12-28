@@ -1,0 +1,118 @@
+namespace bloodlust_core
+
+priv const HOUR: i64 = 3_600_000
+/// The 4th of January 2027, 00:00 UTC, a Monday.
+priv const MONDAY: i64 = 1_799_020_800_000
+
+priv fn every_day(from: u32, until: Option<u32>) -> Schedule { Schedule { on: true, days: Vec.filled(7, true), from, until } }
+
+priv fn only(day: u64, from: u32, until: Option<u32>) -> Schedule { Schedule { days: [i == day for i in 0..7u64], ..every_day(from, until) } }
+
+test "a window over midnight belongs to the day on which it starts" {
+    // Monday from 22:00 to 06:00.
+    let s = only(0, 1_320, .Some(360))
+    let open = Window { start: MONDAY + 22 * HOUR, until: MONDAY + 30 * HOUR, stops: true }
+    assert window_now(s, open.start - 1, 0) is .None
+    for at in [open.start, MONDAY + 24 * HOUR, open.until - 1] { assert window_now(s, at, 0) == .Some(open) }
+    assert window_now(s, open.until, 0) is .None
+    // The night before belongs to Sunday.
+    assert window_now(s, MONDAY + HOUR, 0) is .None
+    assert next_start(s, open.start - 1, 0) == .Some(open.start) && next_start(s, open.start, 0) == .Some(open.start + 168 * HOUR)
+}
+
+test "a window without an end is for its day, and one that ends where it starts for a whole day" {
+    let s = only(0, 600, .None)
+    assert window_now(s, MONDAY + 24 * HOUR - 1, 0) == .Some(Window { start: MONDAY + 10 * HOUR, until: MONDAY + 24 * HOUR, stops: false })
+    assert window_now(s, MONDAY + 24 * HOUR, 0) is .None
+    assert window_now(only(0, 600, .Some(600)), MONDAY + 34 * HOUR - 1, 0) is .Some(w) && w.until == MONDAY + 34 * HOUR
+}
+
+test "the day and the hour are those of the place" {
+    // Tuesday at 01:00 is Monday noon in UTC thirteen hours ahead, and Tuesday noon eleven behind.
+    let s = only(1, 60, .Some(120))
+    assert window_now(s, MONDAY + 12 * HOUR, 780) is .Some(w) && w.start == MONDAY + 12 * HOUR
+    assert window_now(s, MONDAY + 36 * HOUR, -660) is .Some(w) && w.start == MONDAY + 36 * HOUR
+    assert window_now(s, MONDAY + 12 * HOUR, 0) is .None
+}
+
+test "without a day, or switched off, nothing ever starts" {
+    for s in [Schedule { days: Vec.filled(7, false), ..every_day(0, .None) }, Schedule { on: false, ..every_day(0, .None) }] {
+        assert next_start(s, MONDAY, 0) is .None && window_now(s, MONDAY, 0) is .None
+    }
+}
+
+/// Monday at 21:00, and a queue that runs from 22:00 to 06:00 every night.
+priv fn evening(offset: i32) -> World {
+    let w = World.with(2, Served { size: 900_000 })
+    w.e.local_time(offset)
+    w.clock_says(MONDAY + 21 * HOUR - offset.to_i64() * 60_000)
+    w.send(.SaveQueue { value: Queue { schedule: every_day(1_320, .Some(360)), running: false, ..w.window.queues[0].clone() } })
+    w
+}
+
+priv fn World.runs(w: World) -> bool { w.window.queues[0].running }
+
+/// Lets time go by until it is this many minutes after Monday began, on the clocks there.
+priv fn World.pass_to(mut w: World, minutes: i64, offset: i32) {
+    let ms = MONDAY + (minutes - offset.to_i64()) * 60_000
+    while w.now.ms < ms && w.wrong.is_empty() { w.pass(30 * SECOND) }
+}
+
+test "a queue starts and stops by itself, and in between a person decides" {
+    let w = evening(0)
+    w.pass_to(22 * 60 - 1, 0)
+    assert !w.runs()
+    w.pass_to(22 * 60 + 1, 0)
+    assert w.runs()
+    w.send(.StopQueue { id: 100 })
+    w.pass_to(29 * 60, 0)
+    assert !w.runs()
+    w.pass_to(46 * 60 + 1, 0)
+    assert w.runs()
+    w.pass_to(54 * 60 + 1, 0)
+    assert !w.runs() && w.wrong == ""
+}
+
+test "when summer time begins or ends in the night, the hour on the clock counts" {
+    for (before, after) in [(60i32, 120i32), (120, 60)] {
+        for by_hand in [false, true] {
+            let w = evening(before)
+            w.pass_to(23 * 60, before)
+            assert w.runs()
+            if by_hand { w.send(.StopQueue { id: 100 }) }
+            w.pass_to(26 * 60, before)
+            w.e.local_time(after)
+            w.pass_to(30 * 60 - 2, after)
+            // What a person has stopped is not started again by the change.
+            assert w.runs() == !by_hand
+            w.pass_to(30 * 60 + 2, after)
+            assert !w.runs()
+            w.pass_to(46 * 60 + 2, after)
+            assert w.runs() && w.wrong == ""
+        }
+    }
+}
+
+test "a window without an end does not get one when summer time begins" {
+    let w = World.with(2, Served { size: 900_000 })
+    w.e.local_time(60)
+    w.clock_says(MONDAY + 8 * HOUR)
+    w.send(.SaveQueue { value: Queue { schedule: only(0, 600, .None), running: false, ..w.window.queues[0].clone() } })
+    w.pass_to(12 * 60, 60)
+    assert w.runs()
+    w.e.local_time(120)
+    w.pass_to(40 * 60, 120)
+    assert w.runs()
+}
+
+test "a clock that was years ahead does not keep a queue from its next start" {
+    let w = evening(0)
+    w.clock_says(MONDAY + 10_007 * 24 * HOUR)
+    w.pass(120 * SECOND)
+    assert w.runs()
+    w.clock_says(MONDAY + 23 * HOUR)
+    w.pass(120 * SECOND)
+    assert w.runs()
+    w.pass_to(30 * 60 + 2, 0)
+    assert !w.runs()
+}

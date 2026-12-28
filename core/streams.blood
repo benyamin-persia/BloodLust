@@ -1,0 +1,517 @@
+/// Fetches a stream: its list, its keys, and each piece as a flow of its own. The pieces come in any
+/// order and are put together in the right one, as soon as that is possible.
+namespace bloodlust_core
+
+/// A playlist and a key, in bytes at most.
+priv const LIST_LIMIT: u64 = 33_554_432
+priv const KEY_LIMIT: u64 = 16
+
+/// The ledger hears of new pieces this often at the most.
+priv const SAVE_EVERY: u64 = 5 * SECOND
+
+/// What a stream waits for from the window.
+@derive(std.Eq, std.Show, Copy)
+pub enum StreamAsk {
+    List
+    Key { key: u64 }
+}
+
+/// A piece on its way.
+@derive(Copy)
+priv struct Coming {
+    piece: u64
+    flow: u64
+    /// 0 until the file is open.
+    lane: u64 = 0
+    flowing: bool = false
+    bytes: u64 = 0
+    /// Every byte of it has come.
+    full: bool = false
+}
+
+/// A key of the stream.
+@derive(std.Eq)
+priv enum Key {
+    Unknown
+    Asked
+    Known(str)
+}
+
+pub struct StreamRun {
+    /// As in `Joined`.
+    list: str
+    label: str
+    /// The pieces that are in the file, and its length with them.
+    joined: u64
+    pub length: u64
+    /// How many there were when it was begun, or 0.
+    expected: u64
+    pieces: Vec<Piece> = []
+    keys: Vec<Key> = []
+    key_urls: Vec<str> = []
+    /// The first one that nobody has fetched, and those that failed, lowest first.
+    next: u64 = 0
+    again: std.BTreeSet<u64> = std.BTreeSet.new()
+    coming: Vec<Coming> = []
+    /// Those that are here and wait for the ones before them, with their length.
+    ready: Map<u64, u64> = Map.new()
+    joining: bool = false
+    /// The length in time of all pieces, and of those that are here.
+    seconds: f64 = 0.0
+    seconds_here: f64 = 0.0
+    /// The list was found through the list of qualities, in this run.
+    fresh: bool = false
+    saved_at: u64 = 0
+}
+
+pub fn StreamRun.of(j: Option<Joined>) -> StreamRun {
+    let s = j.clone() ?? Joined { list: "", label: "", pieces: 0, length: 0, whole: 0 }
+    StreamRun { list: s.list, label: s.label, joined: s.pieces, length: s.length, expected: s.whole, next: s.pieces }
+}
+
+/// For the ledger.
+pub fn StreamRun.saved(s: StreamRun) -> Joined {
+    Joined { list: s.list.clone(), label: s.label.clone(), pieces: s.joined, length: s.length, whole: s.expected }
+}
+
+priv fn StreamRun.whole_pieces(s: StreamRun) -> u64 {
+    let sum = s.length
+    for x in s.ready.values_view() { sum += x }
+    sum
+}
+
+pub fn StreamRun.here(s: StreamRun) -> u64 { s.coming.fold(s.whole_pieces()) { sum, c => sum + c.bytes } }
+
+/// The size when it is done, as far as the pieces so far can tell. By length in time when the list
+/// has it, and by their number otherwise.
+pub fn StreamRun.guess(s: StreamRun) -> Option<u64> {
+    if s.pieces.is_empty() { return .None }
+    let done = s.joined + s.ready.len()
+    if done == 0 { return .None }
+    if done == s.pieces.len() { return .Some(s.here()) }
+    let share = if s.seconds > 0.0 && s.seconds_here > 0.0 { s.seconds_here / s.seconds } else { done.to_f64() / s.pieces.len().to_f64() }
+    .Some(std.num.max((s.whole_pieces().to_f64() / share).to_u64(), s.here()))
+}
+
+pub fn StreamRun.lanes(s: StreamRun) -> u64 { s.coming.count { c => c.flowing } }
+
+pub fn StreamRun.whole(s: StreamRun) -> Option<u64> { if s.expected == 0 { .None } else { .Some(s.expected) } }
+
+/// The places are pieces.
+pub fn StreamRun.parts(s: StreamRun) -> Vec<Part> {
+    let states: Vec<(u64, PartState)> = [(p, .Done) for p in s.ready.keys_view()]
+    for c in s.coming { states.push((c.piece, if c.full { .Done } else if c.flowing { .Flowing } else { .Connecting })) }
+    states.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<Part> = []
+    if s.joined > 0 { out.push(Part { from: 0, at: s.joined, until: s.joined, state: .Done }) }
+    let at = s.joined
+    for (piece, state) in states {
+        if piece < at { continue }
+        if piece > at { out.push(Part { from: at, at, until: piece, state: .Idle }) }
+        out.push(Part { from: piece, at: if state is .Done { piece + 1 } else { piece }, until: piece + 1, state })
+        at = piece + 1
+    }
+    if at < s.expected { out.push(Part { from: at, at, until: s.expected, state: .Idle }) }
+    out
+}
+
+/// The same for one that does not run.
+pub fn pieces_as_parts(j: Joined) -> Vec<Part> { StreamRun.of(.Some(j.clone())).parts() }
+
+/// The folder for the pieces of an unfinished file.
+pub fn pieces_folder(part: str) -> str { "${std.text.strip_suffix(part, ".part") ?? part}.pieces" }
+
+/// Whether we name a piece like this.
+pub fn is_piece_name(name: str) -> bool { name.len() >= 6 && is_made_of(name, { b => b >= '0' && b <= '9' }) }
+
+priv fn piece_path(part: str, piece: u64) -> str { path_in(pieces_folder(part), padded(piece, 6)) }
+
+pub fn stream_fault(why: NoPlaylist) -> Fault {
+    let (title, hint) = match why {
+        .Odd => ("BloodLust does not know this kind of stream", "The list of its pieces cannot be read. Check the link.")
+        .Protected => ("This stream is protected", "Only the player of the site can open it. BloodLust leaves it alone.")
+        .Live => ("This stream is still live", "It has no end yet. Try again when it is over.")
+    }
+    Fault { kind: .Unsupported, title, hint, detail: "" }
+}
+
+/// Asks for the list of pieces, which may turn out to be the list of qualities.
+pub fn Engine.prepare_stream(mut e: Engine, i: u64) {
+    e.runs[i].phase = .Look
+    let list = if e.runs[i].stream is .Some(s) { s.list.clone() } else { return }
+    e.ask_list(i, list)
+}
+
+/// `list` is empty for the address of the download itself.
+priv fn Engine.ask_list(mut e: Engine, i: u64, list: str) {
+    if e.waits_for_secret(i, [list.clone()]) { return }
+    let .Some(request) = e.request_of(i, list) else { return }
+    e.ask(.Stream { number: e.runs[i].number, what: .List }, .Text { request, limit: LIST_LIMIT })
+}
+
+/// What the server wants to hear with every request, for another address of the same stream.
+priv fn Engine.request_of(e: Engine, i: u64, url: str) -> Option<Request> {
+    let .Some(item) = e.list.view(e.runs[i].id) else { return .None }
+    .Some(e.request_at(item, if url.is_empty() { item.view.url.clone() } else { url }))
+}
+
+/// Whether a password for one of these addresses has to come from the keyring first. The run then
+/// begins again with its list, and finds it here.
+priv fn Engine.waits_for_secret(mut e: Engine, i: u64, urls: Vec<str>) -> bool {
+    if !(e.realm.sites.any { s => s.has_password && !e.secrets.contains(site_secret(s.id)) }) { return false }
+    let .Some(item) = e.list.view(e.runs[i].id) else { return false }
+    for url in urls {
+        if e.secret_wanted_at(item, url) is .Some(name) {
+            e.runs[i].phase = .Secret
+            e.recall(name)
+            return true
+        }
+    }
+    false
+}
+
+/// What a trouble with an address of the stream means.
+priv fn Engine.judge_stream(e: Engine, i: u64, t: Trouble) -> (Fault, Verdict) {
+    let there = e.runs[i].stream is .Some(s) && s.whole_pieces() > 0
+    let (fault, verdict) = judge(t, there)
+    let .Some(item) = e.list.view(e.runs[i].id) else { return (fault, verdict) }
+    let .Some(a) = t.answer else { return (fault, verdict) }
+    // After a piece has come, a 403 means that its address has run out.
+    let wants_login = a.status == 401 || (a.status == 403 && !there && item.has_secrets())
+    if !wants_login || is_home(item.view.url, a.url) || is_opened(item.view.url, a.url) { return (fault, verdict) }
+    let host = host_of(a.url) ?? ""
+    let has_rule = e.realm.site_of(a.url) is .Some(site) && !site.user.is_empty()
+    let far = if has_rule { wrong_login_fault(host) } else { far_login_fault(host, host_of(item.view.url) ?? "") }
+    (Fault { detail: fault.detail, ..far }, verdict)
+}
+
+/// How much of a stream is in the file. 0 for a file.
+pub fn Run.stream_length(r: Run) -> u64 { if r.stream is .Some(s) { s.length } else { 0 } }
+
+/// Nothing of the stream is there after all.
+pub fn Run.stream_from_start(mut r: Run) {
+    let .Some(s) = std.mem.replace(mut r.stream, .None) else { return }
+    s.joined = 0
+    s.length = 0
+    s.next = 0
+    s.seconds_here = 0.0
+    r.stream = .Some(move s)
+}
+
+/// Changes the stream of the run at `i`.
+pub fn Engine.with_stream(mut e: Engine, i: u64, f: |mut StreamRun| -> () from { f }) {
+    let .Some(s) = std.mem.replace(mut e.runs[i].stream, .None) else { return }
+    f(mut s)
+    e.runs[i].stream = .Some(move s)
+}
+
+pub fn Engine.stream_answered(mut e: Engine, number: u64, what: StreamAsk, move reply: HostReply) {
+    let .Some(i) = e.run_with(number) else { return }
+    if e.runs[i].goal is .Some(_) { return }
+    match what {
+        .List => match move reply {
+            .Text { answer, body } => if e.is_file_after_all(i, answer) { e.take_as_file(i) } else { e.read_list_of(i, answer.url, body) }
+            .Failed(trouble) => e.list_failed(i, trouble)
+            _ => {}
+        }
+        .Key { key } => match move reply {
+            .Bytes { hex, .. } => {
+                if hex.len() != 2 * KEY_LIMIT { return e.fail(i, stream_fault(.Odd)) }
+                e.with_stream(i) { mut s => s.keys[key] = .Known(hex.clone()) }
+                e.go_on_stream(i)
+            }
+            .Failed(trouble) => {
+                e.with_stream(i) { mut s => s.keys[key] = .Unknown }
+                let others = e.coming_but(i, 0)
+                e.piece_failed(i, trouble, others)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A new link may lead to a file where there was a stream. That matters only before the first piece.
+priv fn Engine.is_file_after_all(e: Engine, i: u64, a: Answer) -> bool {
+    let .Some(item) = e.list.view(e.runs[i].id) else { return false }
+    let first = e.runs[i].stream is .Some(s) && s.list.is_empty() && s.length == 0
+    first && !is_playlist(a.media, item.view.url)
+}
+
+priv fn Engine.take_as_file(mut e: Engine, i: u64) {
+    e.runs[i].stream = .None
+    // A piece of the stream may have come, though none is in the file.
+    if e.list.view(e.runs[i].id) is .Some(item) && !item.part.is_empty() { e.out.push(.Run(.DropPieces { path: pieces_folder(item.part) })) }
+    e.list.change(e.runs[i].id) { mut item =>
+        item.view.kind = .File
+        item.stream = .None
+        item.looked = 0
+    }
+    e.prepare(i)
+}
+
+priv fn Engine.list_failed(mut e: Engine, i: u64, t: Trouble) {
+    if t.kind is .Large && t.answer is .Some(a) && e.is_file_after_all(i, a) { return e.take_as_file(i) }
+    let (fault, verdict) = e.judge_stream(i, t)
+    if !(verdict is .Final) { return e.try_later(i, move fault, 0) }
+    // The address of a quality may have run out while the one of the stream still works.
+    let old = e.runs[i].stream is .Some(s) && !s.list.is_empty() && !s.fresh
+    if !old { return e.fail(i, move fault) }
+    e.with_stream(i) { mut s => s.list = "" }
+    e.prepare_stream(i)
+}
+
+priv fn Engine.read_list_of(mut e: Engine, i: u64, url: str, body: str) {
+    let read = try read_playlist(body, url)
+    match move read {
+        .Err(why) => e.fail(i, stream_fault(why))
+        .Ok(.Variants(all)) => e.choose_quality(i, all)
+        .Ok(.Pieces(p)) => e.start_pieces(i, move p)
+    }
+}
+
+priv fn Engine.choose_quality(mut e: Engine, i: u64, all: Vec<Variant>) {
+    let .Some(s) = e.runs[i].stream else { return }
+    if s.fresh { return e.fail(i, stream_fault(.Odd)) }
+    let best: Option<u64> = if s.label.is_empty() { .Some(0u64) } else { all.find_index { v => v.label == s.label } }
+    // Another quality does not fit to what is there.
+    let .Some(n) = best else { return e.fail(i, changed_fault()) }
+    if all[n].silent { e.note(e.runs[i].id, "This stream keeps its sound separately, so the file will have none.") }
+    let (list, label) = (all[n].url.clone(), all[n].label.clone())
+    e.with_stream(i) { mut s =>
+        s.list = list.clone()
+        s.label = label.clone()
+        s.fresh = true
+    }
+    e.ask_list(i, list)
+}
+
+priv fn Engine.start_pieces(mut e: Engine, i: u64, move p: Pieces) {
+    let Pieces { all, keys, ending } = move p
+    if e.waits_for_secret(i, keys) || e.waits_for_secret(i, [x.url.clone() for x in all]) { return }
+    let fits = if e.runs[i].stream is .Some(s) { s.joined == 0 || s.expected == all.len() } else { false }
+    if !fits { return e.fail(i, changed_fault()) }
+    let begun = e.runs[i].stream_length() > 0
+    e.with_stream(i) { mut s =>
+        s.expected = all.len()
+        s.seconds = 0.0
+        s.seconds_here = 0.0
+        for n in 0..all.len() {
+            s.seconds += all[n].seconds
+            if n < s.joined { s.seconds_here += all[n].seconds }
+        }
+        s.keys = [Key.Unknown for _ in keys]
+        s.key_urls = keys.clone()
+        s.pieces = all.clone()
+    }
+    let id = e.runs[i].id
+    if !begun && e.list.view(id) is .Some(item) && item.part.is_empty() && ending != "ts" && item.view.name.ends_with(".ts") {
+        let name = item.view.name
+        let other = e.free_name(item.view.folder, "${name[0..name.len() - 3]}.$ending", id)
+        let one_case = e.list.one_case
+        e.list.change(id) { mut item => item.goes_to(item.view.folder.clone(), other, one_case) }
+    }
+    e.claim(i)
+}
+
+/// Puts the next piece behind the others, and fetches as many as there may be connections.
+pub fn Engine.go_on_stream(mut e: Engine, i: u64) {
+    if e.runs[i].goal is .Some(_) { return }
+    e.runs[i].phase = .Fetch
+    e.join_next(i)
+    if e.runs[i].stream is .Some(s) && s.joined == s.pieces.len() { return e.check(i) }
+    if e.now.ns < e.runs[i].wait_until { return }
+    let most = std.num.min(e.connections_of(e.runs[i].id), e.runs[i].most_lanes)
+    while e.coming_but(i, 0) < most && e.fetch_next(i) {}
+}
+
+/// How many pieces are on their way, without the one of `flow`.
+priv fn Engine.coming_but(e: Engine, i: u64, flow: u64) -> u64 {
+    if e.runs[i].stream is .Some(s) { s.coming.count { c => c.flow != flow } } else { 0 }
+}
+
+priv fn Engine.join_next(mut e: Engine, i: u64) {
+    let .Some(s) = e.runs[i].stream else { return }
+    if s.joining || !s.ready.contains(s.joined) { return }
+    let .Some(item) = e.list.view(e.runs[i].id) else { return }
+    e.out.push(.Run(.Join { id: e.runs[i].number, piece: piece_path(item.part, s.joined), target: item.part.clone(), at: s.length }))
+    e.with_stream(i) { mut s => s.joining = true }
+}
+
+pub fn Engine.joined(mut e: Engine, number: u64, move end: Result<u64, Trouble>) {
+    let .Some(i) = e.run_with(number) else { return }
+    let now = e.now.ns
+    let save = false
+    e.with_stream(i) { mut s =>
+        s.joining = false
+        if end is .Ok(length) {
+            let _ = s.ready.remove(s.joined)
+            s.joined += 1
+            s.length = length
+            save = now - s.saved_at >= SAVE_EVERY
+            if save { s.saved_at = now }
+        }
+    }
+    if save { e.list.edit(e.runs[i].id, Dirt { save: true }) { _ => () } }
+    if e.runs[i].goal is .Some(_) { return e.end_if_closed(i) }
+    if end is .Err(trouble) {
+        let (fault, _) = judge(trouble, true)
+        return e.fail(i, move fault)
+    }
+    e.go_on_stream(i)
+}
+
+/// Opens a file for the next piece. False when there is none that can be fetched now.
+priv fn Engine.fetch_next(mut e: Engine, i: u64) -> bool {
+    let .Some(s) = e.runs[i].stream else { return false }
+    let first = s.again.first_cloned()
+    let piece = first ?? s.next
+    if piece >= s.pieces.len() { return false }
+    if s.pieces[piece].key is .Some(k) {
+        match s.keys[k] {
+            .Known(_) => {}
+            .Asked => return false
+            .Unknown => {
+                e.ask_key(i, k)
+                return false
+            }
+        }
+    }
+    let .Some(item) = e.list.view(e.runs[i].id) else { return false }
+    let path = piece_path(item.part, piece)
+    let flow = e.number()
+    e.with_stream(i) { mut s =>
+        if first is .Some(_) { let _ = s.again.remove(piece) } else { s.next += 1 }
+        s.coming.push(Coming { piece, flow })
+    }
+    e.flows.insert(flow, e.runs[i].number)
+    let groups = e.groups_for(e.runs[i].id)
+    e.say(.Vein(.Open { flow, path, size: .None, allocate: .None, groups }))
+    true
+}
+
+priv fn Engine.ask_key(mut e: Engine, i: u64, key: u64) {
+    let url = if e.runs[i].stream is .Some(s) { s.key_urls[key].clone() } else { return }
+    let .Some(request) = e.request_of(i, url) else { return }
+    e.with_stream(i) { mut s => s.keys[key] = .Asked }
+    e.ask(.Stream { number: e.runs[i].number, what: .Key { key } }, .Bytes { request, limit: KEY_LIMIT })
+}
+
+/// The file for a piece is open.
+pub fn Engine.piece_opened(mut e: Engine, i: u64, flow: u64) {
+    if e.runs[i].goal is .Some(_) { return }
+    let .Some(s) = e.runs[i].stream else { return }
+    let .Some(n) = s.coming.find_index({ c => c.flow == flow }) else { return }
+    let p = s.pieces[s.coming[n].piece].clone()
+    let cipher: Option<Cipher> = if p.key is .Some(k) && s.keys[k] is .Known(key) { .Some(Cipher { key: key.clone(), iv: p.iv.clone() }) } else { .None }
+    let .Some(request) = e.request_of(i, p.url) else { return }
+    let lane = e.number()
+    e.with_stream(i) { mut s => s.coming[n].lane = lane }
+    e.say(.Vein(.Draw { flow, lane, request, from: p.from, until: p.until, to: 0, size: .None, whole: p.until is .None, cipher }))
+}
+
+pub fn Engine.piece_began(mut e: Engine, i: u64, flow: u64) {
+    e.with_stream(i) { mut s => for c in mut s.coming { if c.flow == flow { c.flowing = true } } }
+}
+
+/// Answers how many bytes are new.
+pub fn Engine.piece_moved(mut e: Engine, i: u64, flow: u64, at: u64) -> u64 {
+    let more: u64 = 0
+    e.with_stream(i) { mut s =>
+        if s.coming.find_index({ c => c.flow == flow }) is .Some(n) {
+            let bytes = at.saturating_sub(s.pieces[s.coming[n].piece].from)
+            more = bytes.saturating_sub(s.coming[n].bytes)
+            s.coming[n].bytes += more
+        }
+    }
+    more
+}
+
+pub fn Engine.piece_ended(mut e: Engine, i: u64, flow: u64, at: u64, move end: End) {
+    let length: Option<u64> = .None
+    e.with_stream(i) { mut s =>
+        if s.coming.find_index({ c => c.flow == flow }) is .Some(n) {
+            s.coming[n].flowing = false
+            if end is .Full {
+                let p: view Piece = s.pieces[s.coming[n].piece]
+                // With a cipher it is what was written, without one a place at the server.
+                s.coming[n].bytes = if p.key is .Some(_) { at } else { at.saturating_sub(p.from) }
+                s.coming[n].full = true
+                length = .Some(s.coming[n].bytes)
+            }
+        }
+    }
+    // Somebody has closed all of them already.
+    if e.runs[i].goal is .Some(_) { return }
+    e.say(.Vein(.Close { flow, length }))
+    if end is .Failed(trouble) {
+        let others = e.coming_but(i, flow)
+        e.piece_failed(i, trouble, others)
+    }
+}
+
+pub fn Engine.piece_closed(mut e: Engine, i: u64, flow: u64) {
+    let came = false
+    e.with_stream(i) { mut s => if s.coming.find_index({ c => c.flow == flow }) is .Some(n) {
+        if (try s.coming.swap_remove(n)) is .Ok(c) {
+            if c.full {
+                came = true
+                s.seconds_here += s.pieces[c.piece].seconds
+                s.ready.insert(c.piece, c.bytes)
+            } else {
+                let _ = s.again.insert(c.piece)
+            }
+        }
+    } }
+    if came { e.progress(i) }
+    if e.runs[i].goal is .Some(_) { e.end_if_closed(i) } else { e.go_on_stream(i) }
+}
+
+pub fn Engine.piece_broken(mut e: Engine, i: u64, flow: u64, t: Trouble) {
+    e.with_stream(i) { mut s => if s.coming.find_index({ c => c.flow == flow }) is .Some(n) {
+        if (try s.coming.swap_remove(n)) is .Ok(c) { let _ = s.again.insert(c.piece) }
+    } }
+    if e.runs[i].goal is .Some(_) { return e.end_if_closed(i) }
+    let others = e.coming_but(i, 0)
+    e.piece_failed(i, t, others)
+}
+
+/// Every piece is needed, so one that will never come is the end.
+priv fn Engine.piece_failed(mut e: Engine, i: u64, t: Trouble, others: u64) {
+    let (fault, verdict) = e.judge_stream(i, t)
+    match verdict {
+        .Final => e.fail(i, move fault)
+        .Slower { wait } => {
+            e.slow_down(i)
+            e.lane_later(i, move fault, wait, others)
+        }
+        .Again { wait } => e.lane_later(i, move fault, wait, others)
+    }
+}
+
+/// Closes everything that is open. The run ends when the last word about it has come.
+pub fn Engine.stop_stream(mut e: Engine, i: u64, goal: Goal) {
+    match e.runs[i].phase {
+        .Fetch => {
+            e.runs[i].goal = .Some(goal)
+            e.runs[i].phase = .Close
+            let flows = if e.runs[i].stream is .Some(s) { [c.flow for c in s.coming] } else { [] }
+            for flow in flows { e.say(.Vein(.Close { flow, length: .None })) }
+            e.end_if_closed(i)
+        }
+        .Claim | .Close | .Place => e.runs[i].wish(goal)
+        _ => e.end_run(i, .Some(goal))
+    }
+}
+
+priv fn Engine.end_if_closed(mut e: Engine, i: u64) {
+    if e.runs[i].stream is .Some(s) && s.coming.is_empty() && !s.joining {
+        let goal = e.runs[i].goal
+        e.end_run(i, goal)
+    }
+}
+
+/// The address of the list was one of the old link. Its quality stays the same.
+pub fn Engine.forget_list(mut e: Engine, id: u64) {
+    if e.run_of(id) is .Some(i) { e.with_stream(i) { mut s => s.list = "" } }
+    e.list.change(id) { mut item => if item.stream is .Some(j) { item.stream = .Some(Joined { list: "", ..j.clone() }) } }
+}

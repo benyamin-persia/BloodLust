@@ -1,0 +1,36 @@
+/// Dates as servers write them.
+namespace bloodlust_core
+
+priv const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+/// "Sun, 06 Nov 1994 08:49:37 GMT", and the two older ways to write it, as milliseconds since 1970.
+pub fn read_http_date(text: str) -> Option<i64> {
+    let words = [w.clone() for w in std.text.ascii_lower_str(text).replace("-", " ").replace(",", " ").split(" ") if !w.is_empty()]
+    if words.len() < 5 { return .None }
+    // The oldest way has the month before the day, and the year at the end.
+    let old = month_of(words[1]) is .Some(_)
+    let day = number(words[if old { 2 } else { 1 }], 31)?
+    let month = month_of(words[if old { 1 } else { 2 }])?
+    let year = number(words[if old { 4 } else { 3 }], 9999)?
+    if year < 70 { year += 2000 } else if year < 100 { year += 1900 }
+    let clock = words[if old { 3 } else { 4 }].split(":")
+    if clock.len() != 3 || day == 0 || year < 1970 { return .None }
+    let seconds = number(clock[0], 23)? * 3600 + number(clock[1], 59)? * 60 + number(clock[2], 60)?
+    .Some((days_before(year, month, day) * 86_400 + seconds).to_i64() * 1000)
+}
+
+priv fn number(text: str, most: u64) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n > most { .None } else { .Some(n) }
+}
+
+priv fn month_of(text: str) -> Option<u64> {
+    for i in 0..MONTHS.len() { if text == MONTHS[i] { return .Some(i + 1) } }
+    .None
+}
+
+/// Days from the first of 1970. The year starts in March here, so a leap day is the last of it.
+priv fn days_before(year: u64, month: u64, day: u64) -> u64 {
+    let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) }
+    365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719_468
+}

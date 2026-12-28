@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.yappologistic.BloodLust</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>BloodLust</name>
+  <summary>Download files fast, and go on where they stopped</summary>
+  <developer id="io.github.yappologistic">
+    <name>BloodLust contributors</name>
+  </developer>
+  <description>
+    <p>
+      A download manager with a taste for speed. It splits a file into many connections, goes on
+      where it stopped, and never mixes two versions of a file.
+    </p>
+    <ul>
+      <li>Up to 32 connections for one file, which share the rest of the work as they get done</li>
+      <li>Queues with a schedule, speed limits for everything and for each server</li>
+      <li>Checksums, streams, many links at once from a pattern, and categories with folders</li>
+      <li>An extension that takes downloads over from the browser, and a command line</li>
+      <li>Five themes, three kinds of list, and layouts from a small window to a wide one</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.yappologistic.BloodLust.desktop</launchable>
+  <provides>
+    <binary>bloodlust</binary>
+  </provides>
+  <url type="homepage">https://github.com/yappologistic/BloodLust</url>
+  <url type="bugtracker">https://github.com/yappologistic/BloodLust/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Downloads under way, with the parts of one of them beside the list</caption>
+      <image>https://raw.githubusercontent.com/yappologistic/BloodLust/main/assets/hero.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="1.0.0" date="2026-12-28" />
+  </releases>
+</component>

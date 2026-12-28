@@ -1,0 +1,258 @@
+name: Release
+
+# A tag vX.Y.Z builds, tests and publishes. Started by hand it does the same and stops before
+# publishing. So does a pull request that touches the packages.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/actions/**
+      - Cargo.toml
+      - crates/rune/**
+      - crates/bloodlust/Cargo.toml
+      - packaging/**
+      - xtask/src/core.rs
+      - xtask/src/package/**
+      - xtask/src/release.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # A release is never cut off halfway.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  version:
+    name: Version and notes
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the tag with the version
+        run: |
+          rustup toolchain install
+          version=$(cargo xtask version)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME and the version is $version"
+            exit 1
+          fi
+          cargo xtask notes > notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: notes.md
+          if-no-files-found: error
+          retention-days: 14
+
+  # Only pull requests use a cache: a release is built from its sources and from nothing else.
+  linux:
+    name: Build for Linux on ${{ matrix.arch }}
+    needs: version
+    if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.version.result) }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            rustup: 4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            rustup: 9732d6c5e2a098d3521fca8145d826ae0aaa067ef2385ead08e6feac88fa5792
+    # Its C library is old enough for every system the README names, and its clang new enough
+    # for Blood. The runner's own systems have one or the other.
+    container: debian:12-slim
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update -q
+          apt-get install -q --yes --no-install-recommends binutils ca-certificates clang-16 curl \
+            gcc git libc6-dev lld-16 python3-minimal rpm squashfs-tools xz-utils
+          echo /usr/lib/llvm-16/bin >> "$GITHUB_PATH"
+          ln -s /usr/lib/llvm-16/bin/ld.lld /usr/local/bin/ld.lld
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Install Rust
+        env:
+          RUSTUP: https://static.rust-lang.org/rustup/archive/1.29.0/${{ matrix.arch }}-unknown-linux-gnu/rustup-init
+          SHA256: ${{ matrix.rustup }}
+        run: |
+          curl --fail --silent --show-error --proto '=https' --retry 3 --output /tmp/rustup-init "$RUSTUP"
+          echo "$SHA256  /tmp/rustup-init" | sha256sum --check
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name == 'pull_request'
+        with:
+          cache-on-failure: true
+      - name: Build the packages
+        run: cargo xtask package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-linux-${{ matrix.arch }}
+          path: target/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  desktop:
+    name: Build for ${{ matrix.name }}
+    needs: version
+    if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.version.result) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, runner: windows-2025, artifact: programs-windows }
+          - { name: macOS, runner: macos-15, artifact: packages-macos }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name == 'pull_request'
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: cargo xtask package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: target/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble:
+    name: Windows packages, checksums
+    needs: [linux, desktop]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.desktop.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: |
+          rustup toolchain install
+          sudo apt-get update -q
+          sudo apt-get install -q --yes --no-install-recommends nsis
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: parts
+      - name: Build the Windows packages
+        run: |
+          cargo xtask package windows-installers parts/programs-windows
+          mkdir release
+          mv target/dist/* parts/packages-*/* release/
+          cargo xtask release release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+          retention-days: 14
+
+  try:
+    name: Install on ${{ matrix.name }}
+    needs: assemble
+    if: ${{ !cancelled() && needs.assemble.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            runner: ubuntu-24.04
+            test: packaging/linux/test.sh release
+          - name: Linux on ARM
+            runner: ubuntu-24.04-arm
+            test: packaging/linux/test.sh release
+          # The oldest and the newest that there are.
+          - name: Windows Server 2022
+            runner: windows-2022
+            test: pwsh -NoProfile -File packaging/windows/test.ps1 release
+          - name: Windows Server 2025
+            runner: windows-2025
+            test: pwsh -NoProfile -File packaging/windows/test.ps1 release
+          - name: macOS 15
+            runner: macos-15
+            test: packaging/macos/test.sh release
+          - name: macOS 26
+            runner: macos-26
+            test: packaging/macos/test.sh release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Install, start, remove
+        shell: bash
+        run: ${{ matrix.test }}
+
+  publish:
+    name: Publish
+    needs: try
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.try.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # Nothing is built here, and nothing from the repository runs: this job alone may write.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+      # As a draft first: installed apps ask for the newest release, and must not meet one whose
+      # files are still on their way. So what is published is whole, and stays as it is; a draft is
+      # what an earlier attempt has left behind, and GitHub would keep it beside the new one.
+      - name: Publish
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mine='.[] | select(.tag_name == env.GITHUB_REF_NAME)'
+          gh api --paginate "repos/$GH_REPO/releases" --jq "$mine | [.id, .draft] | @tsv" > there.txt
+          while read -r id draft; do
+            if [ "$draft" = false ]; then
+              echo "::notice::$GITHUB_REF_NAME is published already"
+              exit 0
+            fi
+            gh api --method DELETE "repos/$GH_REPO/releases/$id"
+          done < there.txt
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "BloodLust ${GITHUB_REF_NAME#v}" --notes-file notes.md release/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

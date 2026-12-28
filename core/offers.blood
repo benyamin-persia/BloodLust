@@ -1,0 +1,536 @@
+/// New downloads: what is offered, the draft in which a person looks at it, and how it gets into the
+/// list.
+namespace bloodlust_core
+
+/// How many servers are asked at once about the items of a draft.
+priv const LOOKS: u64 = 6
+/// Nobody is asked while a person still types.
+priv const TYPING: u64 = 400_000_000
+/// Answers change the draft this often at the most. What a person does shows at once.
+priv const SAY_EVERY: u64 = 200_000_000
+/// A list of the qualities of a stream, in bytes at most.
+priv const QUALITIES_LIMIT: u64 = 8_388_608
+
+@derive(std.Eq, std.Show, Copy)
+priv enum LookState {
+    Wanted
+    /// The keyring is asked for the login of its site first.
+    Locked
+    Busy
+    Done
+}
+
+/// What is known about a link before its server is asked.
+@derive(std.Eq)
+priv struct Found {
+    address: Address
+    link: Link
+}
+
+/// This, and from `old` what is empty here.
+priv fn Found.over(move f: Found, old: Found) -> Found {
+    if f.address.user.is_empty() { f.address = old.address.clone() }
+    if f.link.name.trim().is_empty() { f.link.name = old.link.name.clone() }
+    if f.link.page.is_empty() { f.link.page = old.link.page.clone() }
+    if f.link.headers.is_empty() { f.link.headers = old.link.headers.clone() }
+    f
+}
+
+/// A `DraftItem` and what it needs to become a download.
+priv struct Candidate {
+    item: DraftItem
+    found: Found
+    /// A person has given it its name, or has said whether it is wanted.
+    named: bool = false
+    decided: bool = false
+    /// It came from outside after a login was typed for the others, and that one is not for it.
+    late: bool = false
+    look: LookState = LookState.Wanted
+    /// Counts up when more is known about the link, so that an answer to the question from before does
+    /// not count any more.
+    turn: u32 = 0
+    answer: Option<Answer> = .None
+    qualities: Vec<Variant> = []
+    /// The file that has its place now.
+    there: Option<Sight> = .None
+}
+
+pub struct DraftState {
+    via: Via
+    text: str
+    items: Vec<Candidate> = []
+    /// Those that came as links, by the line in the text that is one of them.
+    known: Map<str, Found> = Map.new()
+    /// What a person hears of links in the text that are too many, or empty.
+    left_out: str = ""
+    folder: Option<str>
+    pub queue: Option<u64>
+    category: Option<u64> = .None
+    connections: u32 = 0
+    limit: u64 = 0
+    user: str = ""
+    password: str = ""
+    checksum: Option<Checksum> = .None
+    duplicates: Duplicates = Duplicates.Number
+    /// Free bytes in `space_of`, the folder that was asked for last.
+    free: Option<u64> = .None
+    space_of: str = ""
+    look_at: u64
+    dirty: bool = true
+    /// When it may be told next.
+    say_at: u64 = 0
+}
+
+/// The next moment at which something happens by itself.
+pub fn DraftState.due(d: DraftState) -> u64 {
+    let looks = if d.may_look() { d.look_at } else { std.u64.MAX }
+    if d.dirty { std.num.min(looks, d.say_at) } else { looks }
+}
+
+priv fn DraftState.may_look(d: DraftState) -> bool {
+    d.items.any({ c => c.look is .Wanted }) && d.items.count { c => c.look is .Busy } < LOOKS
+}
+
+pub fn Engine.offer(mut e: Engine, move o: Offer) {
+    let quiet = o.quiet || (o.via is .Browser && e.settings.browser.quiet)
+    let folder: Option<str> = if o.folder is .Some(f) && !f.trim().is_empty() { .Some(f.trim().clone()) } else { .None }
+    let queue: Option<u64> = if o.queue is .Some(q) && e.realm.queue(q) is .Some(_) { .Some(q) } else { .None }
+    let old: Option<DraftState> = if quiet { .None } else { std.mem.replace(mut e.draft, .None) }
+    let d = old ?? DraftState { via: o.via, text: "", folder, queue, look_at: e.now.ns }
+    // Lines that are in the text already, and empty ones.
+    let there: Set<str> = Set.new()
+    there.insert("")
+    for line in d.text.split("\n") { there.insert(line.trim().clone()) }
+    let lines: Vec<str> = if d.text.is_empty() { [] } else { [d.text.clone()] }
+    for line in o.text.trim().split("\n") { if !there.contains(line.trim()) { lines.push(line.clone()) } }
+    for link in o.links {
+        let .Some(address) = read_address(link.url) else { continue }
+        let line = address.url.clone()
+        if !there.contains(line) { lines.push(line.clone()) }
+        let found = Found { address, link: link.clone() }
+        d.known.insert(line.clone(), if d.known.get_view(line) is .Some(old) { found.over(old) } else { found })
+    }
+    d.text = std.text.join(lines, "\n")
+    let last = e.last_key
+    e.refill(mut d)
+    if !d.user.is_empty() { for c in mut d.items { if c.item.key > last { c.late = true } } }
+    if quiet { return e.take_in_quietly(move d, o.start) }
+    d.touched(e.now.ns)
+    e.draft = .Some(move d)
+}
+
+priv fn DraftState.touched(mut d: DraftState, now: u64) {
+    d.dirty = true
+    d.say_at = now
+}
+
+/// Makes the items from the text. Those that stay keep what is known about them.
+priv fn Engine.refill(mut e: Engine, mut d: DraftState) {
+    let old: Map<str, Candidate> = Map.new()
+    let items = std.mem.take(mut d.items)
+    for c in move items { old.insert(c.item.url.clone(), move c) }
+    let links = find_links(d.text) { line => if d.known.get_view(line) is .Some(f) { .Some(f.address.clone()) } else { .None } }
+    d.left_out = links.left_out_words()
+    let Links { found, .. } = move links
+    for a in move found {
+        let kept = old.remove(a.url)
+        d.items.push(if move kept is .Some(c) {
+            if d.known.get_view(a.url) is .Some(f) { c.learn(f) }
+            move c
+        } else { e.candidate(move a, d) })
+    }
+    e.refit(mut d)
+}
+
+/// The link has come once more. What is new about it counts from now on, so its server is asked again.
+/// What a person has said about it stays.
+priv fn Candidate.learn(mut c: Candidate, more: Found) {
+    let found = more.clone().over(c.found)
+    if found == c.found { return }
+    c.found = found
+    c.turn += 1
+    if !c.named && !c.found.link.name.trim().is_empty() {
+        let name = file_name(NameHints { given: c.found.link.name.clone(), url: c.item.url.clone() })
+        c.item.name = if c.item.kind is .Stream { stream_name(name) } else { name }
+    }
+    c.look_again()
+}
+
+priv fn Engine.candidate(mut e: Engine, move a: Address, d: DraftState) -> Candidate {
+    e.last_key += 1
+    let link = if d.known.get_view(a.url) is .Some(f) { f.link.clone() } else { Link { url: a.url.clone(), name: "", page: "", headers: [] } }
+    let stream = is_playlist("", a.url)
+    let name = file_name(NameHints { given: link.name.clone(), url: a.url.clone() })
+    let item = DraftItem {
+        key: e.last_key, url: a.url.clone(), name: if stream { stream_name(name) } else { name }, folder: "", kind: if stream { .Stream } else { .File },
+        category: .None, chosen: true, looking: true, size: .None, resumable: .None, fault: .None, twin: .None, taken: false, variants: [], variant: 0,
+    }
+    Candidate { item, found: Found { address: move a, link } }
+}
+
+/// Works out where each item goes, and who has its place already.
+priv fn Engine.refit(mut e: Engine, mut d: DraftState) {
+    let files: Vec<(u64, str)> = []
+    let (one, same) = (if d.items.is_empty() { "" } else { e.place_of(d, d.items[0].item).0 }, true)
+    for i in 0..d.items.len() {
+        let (folder, category) = e.place_of(d, d.items[i].item)
+        if folder != one { same = false }
+        let c: view Candidate = d.items[i]
+        let linked = e.list.with_link(c.item.url)
+        let twin = if linked is .Some(_) { linked } else { e.list.with_path(folder, c.item.name, 0) }
+        files.push((c.item.key.to_u64(), path_in(folder, c.item.name)))
+        d.items[i].item.category = category
+        d.items[i].item.twin = twin
+        d.items[i].item.folder = folder
+    }
+    if files.len() > 0 { e.out.push(.Run(.Look { files, why: .Draft })) }
+    let space_of = if same { one } else { "" }
+    if space_of == d.space_of { return }
+    d.space_of = space_of.clone()
+    d.free = .None
+    if !space_of.is_empty() { e.ask(.DraftSpace { folder: space_of.clone() }, .Space { folder: space_of }) }
+}
+
+priv fn Engine.place_of(e: Engine, d: DraftState, item: DraftItem) -> (str, Option<u64>) {
+    let category = if d.category is .Some(_) { d.category } else { e.realm.category_of(item.name, item.url) }
+    let folder = if d.folder is .Some(f) { folder_in(e.settings.downloads.folder, f) } else { e.folder_for(category) }
+    (folder, category)
+}
+
+/// Which files are there already.
+pub fn Engine.draft_files(mut e: Engine, files: Vec<(u64, str, Option<Sight>)>) {
+    let .Some(d) = std.mem.replace(mut e.draft, .None) else { return }
+    let there: Map<u64, Option<Sight>> = Map.new()
+    for f in files { there.insert(f.0, f.2) }
+    for c in mut d.items {
+        let .Some(seen) = there.get_cloned(c.item.key.to_u64()) else { continue }
+        c.there = seen
+        let taken = seen is .Some(_)
+        if taken != c.item.taken {
+            c.item.taken = taken
+            d.dirty = true
+        }
+    }
+    e.draft = .Some(move d)
+}
+
+pub fn Engine.draft_space(mut e: Engine, folder: str, move reply: HostReply) {
+    let .Some(d) = std.mem.replace(mut e.draft, .None) else { return }
+    if reply is .Space { free } && folder == d.space_of {
+        d.free = .Some(free)
+        d.dirty = true
+    }
+    e.draft = .Some(move d)
+}
+
+/// Categories, or the folder for everything, are others now.
+pub fn Engine.draft_rules_changed(mut e: Engine) {
+    let .Some(d) = std.mem.replace(mut e.draft, .None) else { return }
+    if d.category is .Some(c) && e.realm.category(c) is .None { d.category = .None }
+    e.refit(mut d)
+    d.touched(e.now.ns)
+    e.draft = .Some(move d)
+}
+
+pub fn Engine.edit_draft(mut e: Engine, move edit: DraftEdit) {
+    let .Some(d) = std.mem.replace(mut e.draft, .None) else { return }
+    match move edit {
+        .Text(text) => {
+            d.text = text
+            e.refill(mut d)
+            d.look_at = e.now.ns + TYPING
+        }
+        .Choose { key, on } => for c in mut d.items { if c.item.key == key { c.choose(on) } }
+        .ChooseAll(on) => for c in mut d.items { c.choose(on) }
+        .Name { key, name } => {
+            for c in mut d.items {
+                if c.item.key != key { continue }
+                c.item.name = clean_name(name)
+                c.named = true
+            }
+            e.refit(mut d)
+        }
+        .Variant { key, variant } => for c in mut d.items {
+            if c.item.key == key && variant.to_u64() < c.item.variants.len() { c.item.variant = variant }
+        }
+        .Folder(folder) => {
+            d.folder = if folder is .Some(f) && !f.trim().is_empty() { .Some(f.trim().clone()) } else { .None }
+            e.refit(mut d)
+        }
+        .Queue(queue) => if queue is .Some(q) && e.realm.queue(q) is .None {} else { d.queue = queue }
+        .Category(category) => {
+            d.category = if category is .Some(c) && e.realm.category(c) is .None { .None } else { category }
+            e.refit(mut d)
+        }
+        .Connections(n) => d.connections = std.num.min(n, 32)
+        .Limit(rate) => d.limit = rate
+        .Login { user, password } => {
+            d.user = plain_line(user)
+            d.password = password
+            for c in mut d.items { c.late = false }
+            // Whoever wanted a login gets another look.
+            for c in mut d.items { if c.item.fault is .Some(f) && f.kind is .Login { c.look_again() } }
+            d.look_at = e.now.ns + TYPING
+        }
+        .Checksum(text) => if e.sum_from(text) is .Some(sum) { d.checksum = sum }
+        .Duplicates(how) => d.duplicates = how
+        .LookAgain => {
+            for c in mut d.items { if c.item.fault is .Some(_) { c.look_again() } }
+            d.look_at = e.now.ns
+        }
+    }
+    d.touched(e.now.ns)
+    e.draft = .Some(move d)
+}
+
+priv fn Candidate.choose(mut c: Candidate, on: bool) {
+    c.item.chosen = on
+    c.decided = true
+}
+
+priv fn Candidate.look_again(mut c: Candidate) {
+    c.item.fault = .None
+    c.item.looking = true
+    if !c.decided { c.item.chosen = true }
+    c.look = .Wanted
+}
+
+pub fn Engine.close_draft(mut e: Engine) {
+    e.draft = .None
+    e.say(.Draft(.None))
+}
+
+/// Asks the next servers, and tells the window what is new.
+pub fn Engine.flush_draft(mut e: Engine) {
+    let .Some(d) = std.mem.replace(mut e.draft, .None) else { return }
+    if e.now.ns >= d.look_at { e.look_at_items(mut d) }
+    if d.dirty && e.now.ns >= d.say_at {
+        d.dirty = false
+        d.say_at = e.now.ns + SAY_EVERY
+        e.say(.Draft(.Some(d.shown())))
+    }
+    e.draft = .Some(move d)
+}
+
+priv fn Engine.look_at_items(mut e: Engine, mut d: DraftState) {
+    let free = LOOKS.saturating_sub(d.items.count { c => c.look is .Busy })
+    for i in 0..d.items.len() {
+        if free == 0 { return }
+        if !(d.items[i].look is .Wanted) { continue }
+        if e.site_secret_wanted(d.items[i].item.url) is .Some(name) {
+            d.items[i].look = .Locked
+            e.recall(name)
+            continue
+        }
+        d.items[i].look = .Busy
+        free -= 1
+        if d.items[i].item.kind is .Stream { e.ask_qualities(d, i) } else {
+            let request = e.draft_request(d, i)
+            e.ask(.DraftLook { key: d.items[i].item.key, turn: d.items[i].turn }, .Look { request })
+        }
+    }
+}
+
+priv fn Engine.draft_request(e: Engine, d: DraftState, i: u64) -> Request {
+    let c: view Candidate = d.items[i]
+    let (user, password) = c.login(d)
+    e.request(c.item.url, c.found.link.headers, c.found.link.page, user, password)
+}
+
+/// The login that was in the link, or the one for all of them.
+priv fn Candidate.login(c: Candidate, d: DraftState) -> (str, str) {
+    if c.late { return (c.found.address.user.clone(), c.found.address.password.clone()) }
+    if c.found.address.user.is_empty() { (d.user.clone(), d.password.clone()) } else { (c.found.address.user.clone(), c.found.address.password.clone()) }
+}
+
+priv fn Engine.ask_qualities(mut e: Engine, d: DraftState, i: u64) {
+    let request = e.draft_request(d, i)
+    e.ask(.DraftList { key: d.items[i].item.key, turn: d.items[i].turn }, .Text { request, limit: QUALITIES_LIMIT })
+}
+
+/// The keyring has answered.
+pub fn Engine.draft_unlocked(mut e: Engine) {
+    let .Some(d) = std.mem.replace(mut e.draft, .None) else { return }
+    for c in mut d.items { if c.look is .Locked { c.look = .Wanted } }
+    e.draft = .Some(move d)
+}
+
+/// A server has said something about the item `key`.
+pub fn Engine.draft_answered(mut e: Engine, key: u32, turn: u32, move reply: HostReply) {
+    let .Some(d) = std.mem.replace(mut e.draft, .None) else { return }
+    if d.items.find_index({ c => c.item.key == key && c.turn == turn && c.look is .Busy }) is .Some(i) {
+        match move reply {
+            .Answer(a) => e.draft_looked(mut d, i, move a)
+            .Text { answer, body } => {
+                d.items[i].read_qualities(try read_playlist(body, answer.url))
+                e.refit(mut d)
+            }
+            .Failed(trouble) => {
+                let (fault, verdict) = judge(trouble, false)
+                d.items[i].is_known(.Some(fault), !(verdict is .Final))
+            }
+            _ => d.items[i].is_known(.None, true)
+        }
+        d.dirty = true
+    }
+    e.draft = .Some(move d)
+}
+
+/// Nothing more has to be asked. A fault that stays takes it out of the choice, unless a person
+/// wants it all the same.
+priv fn Candidate.is_known(mut c: Candidate, move fault: Option<Fault>, hope: bool) {
+    c.look = .Done
+    c.item.looking = false
+    c.item.fault = move fault
+    if !hope && !c.decided { c.item.chosen = false }
+}
+
+priv fn Engine.draft_looked(mut e: Engine, mut d: DraftState, i: u64, move a: Answer) {
+    if is_page(a, d.items[i].item.url) { return d.items[i].is_known(.Some(page_fault()), false) }
+    d.items[i].read_answer(move a)
+    if d.items[i].item.kind is .Stream { return e.ask_qualities(d, i) }
+    d.items[i].is_known(.None, true)
+    e.refit(mut d)
+}
+
+priv fn Candidate.read_answer(mut c: Candidate, move a: Answer) {
+    let stream = is_playlist(a.media, c.item.url)
+    if !c.named {
+        let name = file_name(NameHints.of(a, c.item.url, c.found.link.name))
+        c.item.name = if stream { stream_name(name) } else { name }
+    }
+    if stream {
+        c.item.kind = .Stream
+        return
+    }
+    c.item.size = a.size
+    c.item.resumable = .Some(a.ranges)
+    c.answer = .Some(move a)
+}
+
+priv fn Candidate.read_qualities(mut c: Candidate, move read: Result<Playlist, NoPlaylist>) {
+    match move read {
+        .Err(why) => return c.is_known(.Some(stream_fault(why)), false)
+        .Ok(.Variants(all)) => {
+            c.item.variants = [v.label.clone() for v in all]
+            c.qualities = move all
+            if c.item.variant.to_u64() >= c.qualities.len() { c.item.variant = 0 }
+        }
+        .Ok(.Pieces(p)) => if !c.named && c.item.name.ends_with(".ts") {
+            c.item.name = "${c.item.name[0..c.item.name.len() - 3]}.${p.ending}"
+        }
+    }
+    c.is_known(.None, true)
+}
+
+priv fn DraftState.shown(d: DraftState) -> Draft {
+    let (size, chosen): (u64, u32) = (0, 0)
+    for c in d.items {
+        if !c.item.chosen { continue }
+        chosen += 1
+        size = size.saturating_add(c.item.size ?? 0)
+    }
+    let problem = if chosen > 0 || d.text.trim().is_empty() {
+        d.left_out.clone()
+    } else if d.items.is_empty() {
+        "There is no link in this text."
+    } else {
+        "Nothing is chosen."
+    }
+    Draft {
+        via: d.via, text: d.text.clone(), items: [c.item.clone() for c in d.items], folder: d.folder.clone(), queue: d.queue, category: d.category,
+        connections: d.connections, limit: d.limit, user: d.user.clone(), checksum: d.checksum.clone(), duplicates: d.duplicates, size,
+        free: d.free, chosen, problem,
+    }
+}
+
+pub fn Engine.accept_draft(mut e: Engine, start: Start) {
+    let .Some(d) = std.mem.replace(mut e.draft, .None) else { return }
+    if !(d.items.any { c => c.item.chosen }) {
+        e.draft = .Some(move d)
+        return
+    }
+    let alone = d.is_one()
+    for i in 0..d.items.len() {
+        if !d.items[i].item.chosen { continue }
+        let _ = e.take_in(d, i, d.duplicates, start, alone)
+    }
+    e.close_draft()
+}
+
+/// Without a question. A link that is on its way already is not fetched twice.
+priv fn Engine.take_in_quietly(mut e: Engine, move d: DraftState, start: Start) {
+    if d.items.is_empty() { return e.notice(.Bad, "There is no link in this text.", "Copy the address of the file, and try again.", .None) }
+    let new: Vec<u64> = []
+    let alone = d.is_one()
+    for i in 0..d.items.len() {
+        let open = d.items[i].item.twin is .Some(t) && e.list.view(t) is .Some(old) && old.view.url == d.items[i].item.url && !(old.view.status is .Finished)
+        if e.take_in(d, i, if open { .Refresh } else { .Number }, start, alone) is .Some(id) { new.push(id) }
+    }
+    if new.is_empty() { return e.notice(.Info, "It is already in the list.", d.left_out, .None) }
+    if new.len() > 1 { return e.notice(.Good, "${new.len()} downloads were added.", d.left_out, .None) }
+    let name = if e.list.view(new[0]) is .Some(item) { item.view.name.clone() } else { "" }
+    e.notice(.Good, "\"$name\" was added.", "", .Show { id: new[0] })
+}
+
+/// Whether one link is chosen, and no other.
+priv fn DraftState.is_one(d: DraftState) -> bool { d.items.count({ x => x.item.chosen }) == 1 }
+
+/// Puts the item at `i` into the list. Answers its id when it is a new one there. A checksum is only
+/// for one that comes `alone`.
+priv fn Engine.take_in(mut e: Engine, d: DraftState, i: u64, how: Duplicates, start: Start, alone: bool) -> Option<u64> {
+    let c: view Candidate = d.items[i]
+    let is_double = c.item.twin is .Some(_) || c.item.taken
+    if how is .Skip && is_double { return .None }
+    let (user, password) = c.login(d)
+    if how is .Refresh && c.item.twin is .Some(twin) && e.refresh(twin, c, user, password, start) { return .None }
+    let replace = how is .Replace && is_double
+    if replace && c.item.twin is .Some(twin) { e.replace(twin) }
+    let checksum: Option<Checksum> = if alone { d.checksum.clone() } else { .None }
+    e.last_id += 1
+    let id = e.last_id
+    if !password.is_empty() { e.keep_secret(download_secret(id), password) }
+    let answer = c.answer
+    let known = answer is .Some(_)
+    let stream: Option<Joined> = if c.qualities.is_empty() { .None } else {
+        let v: view Variant = c.qualities[c.item.variant.to_u64()]
+        .Some(Joined { list: v.url.clone(), label: v.label.clone(), pieces: 0, length: 0, whole: 0 })
+    }
+    let is_stream = c.item.kind is .Stream
+    e.list.add(Item {
+        view: Download {
+            id, kind: c.item.kind, name: if replace { c.item.name.clone() } else { e.free_name(c.item.folder, c.item.name, id) }, folder: c.item.folder.clone(),
+            url: c.item.url.clone(), page: plain_line(c.found.link.page), status: if start is .Now { .Waiting } else { .Resting }, fault: .None, retry_at: 0,
+            size: c.item.size, done: 0, resumable: c.item.resumable, queue: d.queue, category: c.item.category, connections: d.connections, limit: d.limit,
+            user, headers: clean_headers(c.found.link.headers), added: e.now.ms, finished: 0, ran: 0, missing: false, checksum,
+        }
+        same_as: if answer is .Some(a) { validator(a) } else { "" }
+        stream
+        named: known || c.named || is_stream
+        given: !c.found.link.name.trim().is_empty()
+        placed: known || is_stream || d.folder is .Some(_) || d.category is .Some(_)
+        over: if replace { c.there } else { .None }
+        // Whoever chose it in spite of the fault wants the page.
+        page_ok: c.item.fault is .Some(f) && f.title == page_fault().title
+        has_password: !password.is_empty()
+        modified: if answer is .Some(a) { read_http_date(a.modified) ?? 0 } else { 0 }
+        looked: if known { e.now.ms } else { 0 }
+    })
+    .Some(id)
+}
+
+/// Gives a link to a download that is there. False when it is finished, and has no use for it.
+priv fn Engine.refresh(mut e: Engine, id: u64, c: Candidate, user: str, password: str, start: Start) -> bool {
+    let .Some(item) = e.list.view(id) else { return false }
+    if item.view.status is .Finished { return false }
+    // It is on its way with this very link.
+    if item.view.url == c.item.url && is_going(item.view.status) { return true }
+    let link: view Link = c.found.link
+    let going = is_going(item.view.status) || item.view.status is .Failed
+    let _ = e.lead_to(id, c.item.url)
+    if !link.headers.is_empty() { e.edit_download(id, .Headers(link.headers.clone())) }
+    if !link.page.is_empty() { e.edit_download(id, .Page(link.page.clone())) }
+    if !user.is_empty() { e.edit_download(id, .Login { user: user.clone(), password: password.clone() }) }
+    if start is .Now || going { e.resume(id) }
+    true
+}

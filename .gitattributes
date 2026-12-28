@@ -1,0 +1,2 @@
+# The same bytes on every system. Tests compare files, and scripts for Linux are packed on Windows.
+* text=auto eol=lf

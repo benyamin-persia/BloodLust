@@ -1,0 +1,86 @@
+body {
+	max-width: 640px;
+	margin: 0 auto;
+	padding: 48px 24px 72px;
+}
+
+header {
+	display: flex;
+	align-items: center;
+	gap: 16px;
+	margin-bottom: 8px;
+}
+header .drop {
+	height: 60px;
+}
+header .title {
+	height: 62px;
+}
+
+section {
+	margin-top: 36px;
+}
+h2 {
+	margin-bottom: 14px;
+}
+section > p {
+	margin-bottom: 14px;
+}
+
+.field {
+	display: grid;
+	grid-template-columns: 200px 1fr;
+	align-items: start;
+	gap: 4px 20px;
+	padding: 10px 0;
+}
+.field label,
+.field .label {
+	padding-top: 6px;
+	color: var(--ink);
+}
+.field small {
+	grid-column: 2;
+}
+.field input[type="checkbox"] {
+	margin-top: 7px;
+}
+
+.pair {
+	display: grid;
+	grid-template-columns: 1fr 96px auto;
+	gap: 10px;
+}
+#state {
+	min-height: 40px;
+	margin-top: 12px;
+}
+#state.fine {
+	color: var(--ink);
+}
+#state.wrong {
+	color: var(--blood-ink);
+}
+ol {
+	margin-bottom: 14px;
+	padding-left: 20px;
+	color: var(--soft);
+}
+li {
+	padding: 2px 0 2px 4px;
+}
+
+@media (max-width: 560px) {
+	.field {
+		grid-template-columns: 1fr;
+	}
+	.field small {
+		grid-column: 1;
+	}
+	.pair {
+		grid-template-columns: 1fr 96px;
+	}
+	.pair button {
+		grid-column: 1 / -1;
+	}
+}

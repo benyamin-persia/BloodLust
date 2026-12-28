@@ -1,0 +1,62 @@
+/// When the bytes that are here count for the file at an address. Two files in one would be the worst
+/// of all ends, so this is asked before a download goes on with a part, and with each connection.
+///
+/// A server gives its file a sign, a tag or a date, and a size. Each may say that it is the file of
+/// which a part is here, that it is another one, or nothing, when one side does not know it or a tag
+/// would have to be held against a date. A file that is shorter than its part is another one, too.
+///
+///     what the answer says      at the address of the part     at another address
+///     one speaks against it     no                             no
+///     else, one speaks for it   yes                            yes
+///     nothing speaks            yes                            no
+///
+/// So all bytes of a file are from answers that did not contradict each other, and where the address
+/// has changed, something spoke for it. Without a byte here there is nothing to ask, and nothing that
+/// the old address said is kept: `Engine.start_run` forgets it.
+///
+/// What nobody can tell: a file that was replaced by another one of the same size, on a server that
+/// gives no signs. A checksum is for that.
+namespace bloodlust_core
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Speaks {
+    For
+    Against
+    Nothing
+}
+
+/// What a server has to repeat: a strong `ETag`, or the date of `Last-Modified`.
+pub fn validator(a: Answer) -> str {
+    if !a.etag.is_empty() && !a.etag.starts_with("W/") { a.etag.clone() } else { a.modified.clone() }
+}
+
+/// What an answer says about the file of `item`.
+pub fn speaks(item: Item, a: Answer) -> Speaks {
+    let sign = by_sign(item.same_as, a)
+    let size: Speaks = match a.size {
+        .None => .Nothing
+        .Some(has) => if item.view.size is .Some(had) { if had == has { .For } else { .Against } }
+            else if has < item.view.done { .Against } else { .Nothing }
+    }
+    if sign is .Against || size is .Against { return .Against }
+    if sign is .For || size is .For { .For } else { .Nothing }
+}
+
+/// The veins compare in the same way.
+priv fn by_sign(same_as: str, a: Answer) -> Speaks {
+    let is_tag = same_as.starts_with("\"")
+    let now = if is_tag { a.etag.clone() } else { a.modified.clone() }
+    if same_as.is_empty() || now.is_empty() { return .Nothing }
+    // Some servers call a tag weak only because they could have packed the file.
+    if is_tag && now == "W/$same_as" { return .For }
+    if now == same_as { .For } else { .Against }
+}
+
+/// Whether the part of `item` goes on with this answer.
+pub fn belongs(item: Item, a: Answer) -> bool {
+    match speaks(item, a) {
+        .For => true
+        .Against => false
+        .Nothing => !item.elsewhere
+    }
+}

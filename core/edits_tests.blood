@@ -1,0 +1,507 @@
+/// What a person does to downloads that are in the list, and what stays of it after a crash.
+namespace bloodlust_core
+
+/// `x.bin` and `y.bin`, both finished, with 1 000 and 2 000 bytes.
+priv fn two_finished(seed: u64) -> World {
+    let w = World.with(seed, Served { size: 1_000 })
+    w.web.insert(Y.clone(), Served { size: 2_000 })
+    w.send(.Offer { value: one_link(X) })
+    w.rest()
+    w.send(.Offer { value: one_link(Y) })
+    w.rest()
+    w
+}
+
+const Y: str = "https://a.org/y.bin"
+
+priv fn World.rename(mut w: World, id: u64, name: str) { w.send(.EditDownload { id, change: .Name(name.clone()) }) }
+
+test "what was removed and brought back is in the ledger again" {
+    for files in [false, true] {
+        let w = two_finished(1)
+        w.send(.Remove { ids: [1], files })
+        w.rest()
+        w.send(.UndoRemove)
+        w.rest()
+        w.crash()
+        w.rest()
+        assert w.wrong == ""
+        assert w.window.order == [1, 2]
+        assert w.shown(1).status is .Finished && w.shown(1).missing == files
+    }
+}
+
+test "brought back before its file is in the trash, it is missing all the same" {
+    for seed in 0..60u64 {
+        let w = two_finished(seed)
+        w.send(.Remove { ids: [1], files: true })
+        if seed % 2 == 0 { let _ = w.step() }
+        w.send(.UndoRemove)
+        w.rest()
+        assert w.wrong == ""
+        assert !w.any_file("x.bin") && w.shown(1).missing
+    }
+}
+
+test "a hundred files of one name get a hundred names, without a gap" {
+    let w = World.new(2)
+    w.open()
+    for i in 1..101u64 { w.send(.Offer { value: Offer { start: .Later, ..one_link("https://a.org/$i/x.bin") } }) }
+    w.rest()
+    for i in 1..101u64 { assert w.shown(i).name == if i == 1 { "x.bin" } else { "x ($i).bin" } }
+    // One in the middle is free again, and is given to somebody at some time or not, but never twice.
+    w.send(.Remove { ids: [50], files: false })
+    w.send(.Offer { value: Offer { start: .Later, ..one_link("https://a.org/101/x.bin") } })
+    let name = w.shown(101).name
+    assert name.starts_with("x (") && w.window.order.count({ id => w.shown(id).name == name }) == 1
+}
+
+test "an id that is gone does not stand in the way of the others" {
+    let w = two_finished(1)
+    w.send(.Remove { ids: [99, 1], files: false })
+    w.rest()
+    assert w.wrong == "" && w.window.order == [2]
+    w.send(.UndoRemove)
+    assert w.window.order == [1, 2]
+}
+
+test "whoever gets the name of a lost file, the loser hears of it" {
+    let w = two_finished(1)
+    w.lose("/dl/x.bin")
+    w.rename(2, "x.bin")
+    w.rest()
+    assert w.wrong == ""
+    assert w.shown(2).name == "x.bin" && w.shown(1).missing && !w.shown(2).missing
+}
+
+test "a file that cannot be renamed because it is gone is missing" {
+    let w = two_finished(1)
+    w.lose("/dl/x.bin")
+    w.rename(1, "z.bin")
+    w.rest()
+    assert w.wrong == ""
+    assert w.shown(1).missing && w.shown(1).name == "x.bin"
+}
+
+test "one that comes back after its file went to another is missing" {
+    let w = two_finished(1)
+    w.send(.Remove { ids: [1], files: false })
+    w.lose("/dl/x.bin")
+    w.rename(2, "x.bin")
+    w.rest()
+    w.send(.UndoRemove)
+    assert w.shown(1).missing && !w.shown(2).missing
+    w.rest()
+    assert w.wrong == ""
+    assert w.shown(1).missing && !w.shown(2).missing
+}
+
+test "one whose file is in the trash does not take one that somebody has put in its place" {
+    let w = two_finished(1)
+    w.send(.Remove { ids: [1], files: true })
+    w.rest()
+    w.put_strange(w.path("/dl/x.bin"), false)
+    w.send(.UndoRemove)
+    w.rest()
+    assert w.shown(1).missing
+    w.send(.Remove { ids: [1], files: true })
+    w.rest()
+    assert w.length_at("/dl/x.bin") is .Some(_) && w.wrong == ""
+}
+
+test "nor does one that went to the trash while it got its name" {
+    for seed in 0..20u64 {
+        let w = World.with(seed, Served { size: 1_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.until("its place") { w => w.jobs[1].len() > 0 && w.jobs[1][0] is .Place { .. } }
+        w.send(.Remove { ids: [1], files: true })
+        w.rest()
+        w.put_strange(w.path("/dl/x.bin"), false)
+        w.send(.UndoRemove)
+        w.rest()
+        assert w.shown(1).missing && w.trash.len() == 1 && w.wrong == ""
+    }
+}
+
+test "one that comes back does not take the old file of another that starts over in its place" {
+    let w = two_finished(1)
+    w.send(.Remove { ids: [1], files: true })
+    w.rest()
+    w.rename(2, "x.bin")
+    w.rest()
+    // It keeps the old file until the new one is whole.
+    let _ = w.web.modify("https://a.org/y.bin") { mut s => s.refuses = 404 }
+    w.send(.Restart { ids: [2] })
+    w.rest()
+    w.send(.UndoRemove)
+    w.rest()
+    assert w.shown(1).missing && w.shown(2).status is .Failed && w.length_at("/dl/x.bin") is .Some(_)
+    w.send(.EditDownload { id: 1, change: .Folder(w.path("/other")) })
+    w.rest()
+    assert w.length_at("/dl/x.bin") == .Some(2_000) && w.wrong == ""
+}
+
+test "one that starts over writes over its own old file, and over nobody else's" {
+    for folder in ["/dl", "/other"] {
+        let w = two_finished(1)
+        w.put("$folder/mine.txt", 7)
+        w.send(.Restart { ids: [1] })
+        w.send(.PauseAll)
+        w.rest()
+        // It has another name or folder now, and somebody's own file is there already.
+        if folder != "/dl" { w.send(.EditDownload { id: 1, change: .Folder(w.path(folder)) }) }
+        w.rest()
+        w.rename(1, "mine.txt")
+        w.send(.Resume { ids: [1] })
+        w.rest()
+        assert w.shown(1).status is .Finished && w.shown(1).name == "mine (2).txt"
+        assert w.length_at("$folder/mine.txt") == .Some(7) && w.wrong == ""
+    }
+}
+
+test "one that comes back while its file goes to the trash is not there, also when another one has its name" {
+    let other = "https://a.org/gone.bin"
+    for seed in 0..40u64 {
+        let w = World.with(seed, Served { size: 6_000_000 })
+        w.web.insert(other.clone(), Served { size: 1, refuses: 404 })
+        w.send(.Offer { value: from_browser(other, "x (2).bin") })
+        w.rest()
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(2, 1)
+        // Somebody else takes the name in the meantime.
+        w.put("/dl/x.bin", 7)
+        w.rest()
+        assert w.shown(1).name == "x (2).bin" && w.shown(2).name == "x (2).bin" && w.shown(2).status is .Finished
+        w.send(.Remove { ids: [2], files: true })
+        w.send(.UndoRemove)
+        w.rest()
+        assert w.shown(2).missing == (w.length_at("/dl/x (2).bin") is .None) && w.wrong == ""
+    }
+}
+
+test "one that replaces another takes its place, unless the other comes back before" {
+    for back in [false, true] {
+        let w = two_finished(1)
+        let _ = w.web.modify(X) { mut s => s.size = 9_000_000 }
+        w.send(.Offer { value: Offer { quiet: false, ..one_link(X) } })
+        w.rest()
+        w.send(.EditDraft(.Duplicates(.Replace)))
+        w.send(.AcceptDraft { start: .Now })
+        w.until_here(3, 1)
+        assert w.window.order == [2, 3] && w.shown(3).name == "x.bin" && w.length_at("/dl/x.bin") == .Some(1_000)
+        if back { w.send(.UndoRemove) }
+        w.rest()
+        if !back { w.send(.UndoRemove) }
+        w.rest()
+        assert w.shown(3).status is .Finished && w.shown(1).missing == !back
+        assert w.shown(3).name == (if back { "x (2).bin" } else { "x.bin" })
+        assert w.length_at("/dl/x.bin") == .Some(if back { 1_000 } else { 9_000_000 }) && w.wrong == ""
+    }
+}
+
+test "one that starts over does not write over the file of another that took its place" {
+    let w = two_finished(1)
+    w.send(.Restart { ids: [1] })
+    w.send(.PauseAll)
+    w.rest()
+    w.lose("/dl/x.bin")
+    w.rename(2, "x.bin")
+    w.rest()
+    assert w.shown(2).name == "x.bin"
+    w.send(.Resume { ids: [1] })
+    w.rest()
+    assert w.shown(1).status is .Finished && w.shown(1).name == "x (2).bin" && w.length_at("/dl/x.bin") == .Some(2_000)
+    assert !w.shown(2).missing && w.wrong == ""
+}
+
+test "one that comes back after its unfinished file went to another starts over" {
+    for seed in 0..30u64 {
+        let w = World.with(seed, Served { size: 9_000_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(1, 1)
+        w.send(.Pause { ids: [1] })
+        w.rest()
+        w.send(.Remove { ids: [1], files: false })
+        w.lose("/dl/x.bin.part")
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(2, 1)
+        w.send(.UndoRemove)
+        w.end_well()
+        assert w.wrong == ""
+        assert w.window.order.len() == 2
+    }
+}
+
+test "an address is asked for its file, though the one before it had an empty one" {
+    for seed in 0..60u64 {
+        let w = World.with(seed, Served { size: 0 })
+        w.web.insert(Y.clone(), Served { size: 5_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.until("the size") { w => w.window.downloads.get_view(1) is .Some(d) && d.size == .Some(0) }
+        if w.shown(1).status is .Finishing || w.shown(1).status is .Finished { continue }
+        w.send(.EditDownload { id: 1, change: .Url(Y.clone()) })
+        w.end_well()
+        assert w.wrong == ""
+        assert w.length_of(path_in(w.shown(1).folder, w.shown(1).name)) == .Some(5_000)
+    }
+}
+
+test "a part goes on at a new address only when something says that it is the same file" {
+    let parts: u64 = 0
+    for (tells_size, size, goes_on) in [(true, 9_000_000u64, true), (true, 8_000_000, false), (false, 9_000_000, false)] {
+        for seed in 0..20u64 {
+            let w = World.with(seed, Served { size: 9_000_000, tells_size, tells_tag: false, what: "one" })
+            w.web.insert(Y.clone(), Served { size, tells_size, tells_tag: false, what: if goes_on { "one" } else { "other" } })
+            w.send(.Offer { value: one_link(X) })
+            w.until_here(1, 1_000_000)
+            w.send(.Pause { ids: [1] })
+            w.rest()
+            // With the last byte it is the file of the old address, and nobody is asked any more.
+            if w.shown(1).done == 9_000_000 { continue }
+            parts += 1
+            w.send(.EditDownload { id: 1, change: .Url(Y.clone()) })
+            w.send(.Resume { ids: [1] })
+            w.rest()
+            assert w.shown(1).status is .Finished == goes_on
+            if !goes_on { assert w.shown(1).fault is .Some(f) && f.kind is .Changed }
+        }
+    }
+    assert parts > 10
+}
+
+test "one that is off the list does not throw away the file that another has made in its place" {
+    for seed in 0..40u64 {
+        let w = World.with(seed, Served { size: 9_000_000 })
+        w.gulp = 400_000
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(1, 1_000_000)
+        w.send(.Pause { ids: [1] })
+        w.rest()
+        // The user clears up by hand, and then adds the link again.
+        w.lose("/dl/x.bin.part")
+        w.send(.Remove { ids: [1], files: false })
+        w.send(.Offer { value: one_link(X) })
+        // On Windows another case is the same name.
+        if w.windows { w.rename(2, "X.bin") }
+        w.until_here(2, 1_000_000)
+        assert w.has_file(w.path("/dl/x.bin.part"))
+        if seed % 4 < 2 {
+            // Only the last ones can come back, so this is the end of the old one.
+            w.send(.Offer { value: Offer { start: .Later, ..one_link(Y) } })
+            w.send(.Remove { ids: [3], files: false })
+        } else { w.send(.UndoRemove) }
+        w.end_well()
+        assert w.wrong == ""
+        assert w.shown(2).status is .Finished
+    }
+}
+
+test "one that still ends off the list does not throw it away either" {
+    let reached: u64 = 0
+    for seed in 0..300u64 {
+        let w = World.with(seed * 2, Served { size: 9_000_000 })
+        w.gulp = 400_000
+        w.send(.Offer { value: Offer { start: .Later, ..one_link(Y) } })
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(2, 1_000_000)
+        // Not on Windows: there nobody can delete a file that is open.
+        w.lose("/dl/x.bin.part")
+        w.send(.Remove { ids: [2], files: true })
+        w.send(.Remove { ids: [1], files: false })
+        w.send(.Offer { value: one_link(X) })
+        // The new file is there while the old run still ends.
+        let both = false
+        while !both && w.e.parting.len() > 0 && w.step() { both = w.length_at("/dl/x.bin.part") is .Some(_) }
+        if both { reached += 1 }
+        w.end_well()
+        assert w.wrong == ""
+        assert w.shown(3).status is .Finished
+    }
+    assert reached > 20
+}
+
+test "nobody takes the file of another one for its own" {
+    let w = two_finished(1)
+    // As long as the other one, so that the length says nothing.
+    w.web.insert(X.clone(), Served { size: 2_000 })
+    w.send(.Restart { ids: [1] })
+    w.rest()
+    // The user has moved x.bin away, and y.bin gets its name.
+    w.lose("/dl/x.bin")
+    w.send(.LookForFiles)
+    w.rest()
+    assert w.shown(1).missing
+    w.rename(2, "x.bin")
+    w.rest()
+    assert w.shown(2).name == "x.bin" && !w.shown(2).missing
+    w.send(.LookForFiles)
+    w.rest()
+    assert w.shown(1).missing
+    // Its own name changes without a file, and starting over does not write over y.
+    w.send(.Restart { ids: [1] })
+    w.rest()
+    assert w.wrong == ""
+    assert w.length_at("/dl/x.bin") == .Some(2_000)
+    assert w.shown(1).name != "x.bin" && w.length_at(path_in("/dl", w.shown(1).name)) == .Some(2_000)
+}
+
+test "a missing one is back only with a file as long as its own" {
+    let w = two_finished(1)
+    w.lose("/dl/x.bin")
+    w.send(.LookForFiles)
+    w.rest()
+    w.put("/dl/x.bin", 77)
+    w.send(.LookForFiles)
+    w.rest()
+    assert w.shown(1).missing
+    w.put("/dl/x.bin", 1_000)
+    w.send(.LookForFiles)
+    w.rest()
+    assert !w.shown(1).missing
+}
+
+test "a missing one has no file that could be moved, checked or thrown away" {
+    let w = two_finished(1)
+    w.lose("/dl/x.bin")
+    w.send(.LookForFiles)
+    w.rest()
+    // This belongs to somebody else.
+    w.put("/dl/x.bin", 5)
+    w.rename(1, "z.bin")
+    w.send(.EditDownload { id: 1, change: .Folder(w.path("/other")) })
+    w.rest()
+    assert w.shown(1).name == "z.bin" && w.shown(1).folder == w.path("/other")
+    w.rename(1, "x.bin")
+    w.send(.EditDownload { id: 1, change: .Folder(w.path("/dl")) })
+    w.send(.Verify { id: 1, algorithm: .Md5, expected: "" })
+    w.send(.Remove { ids: [1], files: true })
+    w.rest()
+    assert w.wrong == ""
+    assert w.length_at("/dl/x.bin") == .Some(5) && w.trash == []
+}
+
+test "an unfinished file goes when there is no way back" {
+    for seed in 0..40u64 {
+        let w = World.with(seed, Served { size: 9_000_000 })
+        w.web.insert(Y.clone(), Served { size: 2_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(1, 1)
+        if seed % 2 == 0 {
+            w.send(.Pause { ids: [1] })
+            w.rest()
+        }
+        w.send(.Remove { ids: [1], files: false })
+        if seed % 4 < 2 { w.rest() }
+        assert w.any_file("x.bin.part")
+        if seed % 8 < 4 {
+            // The next removal takes the place of this one.
+            w.send(.Offer { value: one_link(Y) })
+            w.rest()
+            w.send(.Remove { ids: [2], files: false })
+            w.rest()
+        } else {
+            w.quit()
+        }
+        assert w.wrong == ""
+        assert !w.any_file(".part")
+    }
+}
+
+test "files are thrown away only when they are closed" {
+    for seed in 0..40u64 {
+        let w = World.with(seed, Served { size: 9_000_000 })
+        w.web.insert(Y.clone(), Served { size: 9_000_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.send(.Offer { value: one_link(Y) })
+        w.until_here(1, 1)
+        w.send(.Remove { ids: [1], files: seed % 2 == 0 })
+        // Now the first one has no way back any more, though its file is still open.
+        w.send(.Remove { ids: [2], files: seed % 4 < 2 })
+        w.rest()
+        w.quit()
+        assert w.wrong == ""
+        assert !w.any_file(".part")
+    }
+}
+
+test "one that is brought back while its file is closed goes on where it was" {
+    for seed in 0..40u64 {
+        let w = World.with(seed, Served { size: 9_000_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(1, 1)
+        w.send(.Remove { ids: [1], files: seed % 2 == 0 })
+        for _ in 0..seed % 5 { let _ = w.step() }
+        w.send(.UndoRemove)
+        w.end_well()
+        assert w.wrong == ""
+        assert w.window.order == [1]
+    }
+}
+
+test "two that say they have the same unfinished file both start over" {
+    let w = World.new(2)
+    w.web.insert(X.clone(), Served { size: 900_000 })
+    w.web.insert(Y.clone(), Served { size: 900_000 })
+    // What a crash in the middle of a move has left.
+    let line = "\"status\":\"paused\",\"folder\":\"/dl\",\"added\":1,\"size\":900000,\"resumable\":true,\"spans\":[{\"from\":0,\"until\":500000}],\"part\":\"/dl/x.bin.part\",\"named\":true,\"placed\":true}}\n"
+    w.ledger.push_str("{\"p\":{\"id\":1,\"url\":\"$X\",\"name\":\"x.bin\",$line")
+    w.ledger.push_str("{\"p\":{\"id\":2,\"url\":\"$Y\",\"name\":\"y.bin\",$line")
+    w.put("/dl/x.bin.part", 900_000)
+    w.open()
+    assert w.window.order == [1, 2]
+    w.end_well()
+    w.quit()
+    assert w.wrong == ""
+    assert !w.any_file(".part")
+}
+
+test "a file that is gone may be made anew by another one" {
+    for seed in 0..60u64 {
+        let w = World.with(seed, Served { size: 9_000_000 })
+        w.web.insert(Y.clone(), Served { size: 9_000_000 })
+        w.send(.Offer { value: one_link(X) })
+        w.until_here(1, 1)
+        w.send(.Pause { ids: [1] })
+        w.rest()
+        // The other one gets the name, and the file that belonged to it.
+        w.rename(1, "z.bin")
+        w.send(.Offer { value: one_link(Y) })
+        w.rename(2, "x.bin")
+        w.lose("/dl/x.bin.part")
+        if seed % 2 == 0 { w.until_here(2, 1) } else { w.until("a claim") { w => w.e.runs.any { r => r.id == 2 && r.phase is .Claim } } }
+        w.end_well()
+        assert w.wrong == ""
+    }
+}
+
+test "what is on its way when the window closes is still written down" {
+    for seed in 0..40u64 {
+        let w = two_finished(seed)
+        w.rename(1, "z.bin")
+        w.send(.EditDownload { id: 2, change: .Folder(w.path("/other")) })
+        w.quit()
+        w.open()
+        w.rest()
+        assert w.wrong == ""
+        assert w.cut_short == 0
+        assert w.shown(1).name == "z.bin" && !w.shown(1).missing && w.shown(2).folder == w.path("/other") && !w.shown(2).missing
+    }
+}
+
+test "a file that a missing one has found again is not also that of one that comes back" {
+    // Two files of one length.
+    let w = World.with(1, Served { size: 1_000 })
+    w.web.insert("https://b.org/y.bin", Served { size: 1_000 })
+    for url in [X.clone(), "https://b.org/y.bin"] { w.send(.Offer { value: one_link(url) }) }
+    w.rest()
+    w.lose("/dl/x.bin")
+    w.rename(2, "x.bin")
+    w.rest()
+    w.send(.Remove { ids: [2], files: false })
+    w.send(.LookForFiles)
+    w.rest()
+    assert !w.shown(1).missing
+    w.send(.UndoRemove)
+    w.rest()
+    assert w.shown(2).missing && !w.shown(1).missing && w.wrong == ""
+}

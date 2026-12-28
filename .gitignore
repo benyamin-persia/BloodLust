@@ -1,0 +1,14 @@
+/target*
+/dist
+/core/.blood
+/core/build
+
+# Never committed, wherever they turn up
+*.key
+*.pem
+.env
+.DS_Store
+__pycache__/
+
+# Pictures of a page that somebody just looked at.
+/*.png

@@ -1,0 +1,49 @@
+namespace bloodlust_core
+
+priv const TICK: u64 = 100_000_000
+
+test "an even stream has its speed from the first moment on" {
+    let s = Speed.at(0)
+    for i in 1..200u64 {
+        s.add(1_000_000)
+        let read = s.read(i * TICK)
+        assert read > 9_999_999.0 && read < 10_000_001.0
+    }
+}
+
+test "after three seconds without a byte it is half, whatever the steps" {
+    for step in [1u64, 6, 30] {
+        let s = Speed.at(0)
+        for i in 1..600u64 {
+            s.add(1_000_000)
+            let _ = s.read(i * TICK)
+        }
+        let from = 599 * TICK
+        let last = 0.0
+        for i in 1..30 / step + 1 { last = s.read(from + i * step * TICK) }
+        assert last > 4_990_000.0 && last < 5_010_000.0
+    }
+}
+
+test "it never leaves the range of what was seen" {
+    let steps: u64 = 0
+    for seed in 0..500u64 {
+        let t = std.tape.fresh(seed)
+        let s = Speed.at(5)
+        let now: u64 = 5
+        let most = 0.0
+        for _ in 0..t.pick(40) {
+            let (bytes, passed) = (t.pick(1_000_000), 20_000_000 + t.pick(2_000_000_000))
+            now += passed
+            steps += 1
+            s.add(bytes)
+            most = std.num.max(most, bytes.to_f64() * 1_000_000_000.0 / passed.to_f64())
+            let read = s.read(now)
+            assert read >= 0.0 && read <= most * 1.000001
+            // Asked again at once it says the same.
+            assert s.read(now) == read && s.read(now + 1) == read
+        }
+    }
+    // The cases reach what they are for.
+    assert steps > 5_000
+}

@@ -1,0 +1,251 @@
+/// The disk of the small world, and what the lanes of the core do with it.
+namespace bloodlust_core
+
+/// Bytes `from..until` of a file on the disk, which came from place `source` of the thing `tag`.
+@derive(std.Eq, std.Show, Copy)
+pub struct Bit {
+    from: u64
+    until: u64
+    tag: u64
+    source: u64
+    /// It would survive a power cut.
+    safe: bool = false
+    /// Which open file wrote it.
+    flow: u64 = 0
+}
+
+pub struct DiskFile {
+    length: u64 = 0
+    bits: Vec<Bit> = []
+    /// Two lanes have written the same byte.
+    clash: bool = false
+    /// As in `Sight`.
+    modified: i64 = 0
+    number: u64 = 0
+    /// It is none, but in the way of one.
+    is_folder: bool = false
+}
+
+fn World.key(w: World, path: str) -> str { if w.windows { std.text.lower(path) } else { path.clone() } }
+
+/// All files, with paths as a test writes them.
+pub fn World.files(w: World) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in w.disk.keys() { out.push(if w.windows { std.text.replace(path, "\\", "/")[2..].clone() } else { path.clone() }) }
+    out.sort()
+    out
+}
+
+/// Somebody else takes a file away, or puts one there.
+pub fn World.lose(mut w: World, path: str) { let _ = w.take_file(w.path(path)) }
+
+pub fn World.put(mut w: World, path: str, length: u64) { w.make_file(w.path(path), length) }
+
+pub fn World.length_at(w: World, path: str) -> Option<u64> { w.length_of(w.path(path)) }
+
+/// Somebody else has a file or a folder of their own here from now on, if there is room for it.
+pub fn World.put_strange(mut w: World, path: str, is_folder: bool) {
+    if w.has_file(path) { return }
+    w.make_file(path, 7)
+    if is_folder { w.on_file(path) { mut f => f.is_folder = true } }
+    if folder_of(path).ends_with(".pieces") { let _ = w.folders.insert(folder_of(path)) }
+    let _ = w.strange.insert(w.key(path))
+    if w.tells { w.tale.push("somebody else writes $path") }
+}
+
+fn World.take_file(mut w: World, path: str) -> Option<DiskFile> {
+    w.must_be_ours(path)
+    w.disk.remove(w.key(path))
+}
+
+/// Unfinished files and folders for pieces, but for what somebody else has made.
+pub fn World.litter(w: World) -> Vec<str> {
+    let out = [p.clone() for p in w.disk.keys() if p.contains(".part") && !w.strange.contains(p)]
+    for folder in w.folders.items() { if !(w.strange.items().any { p => folder_of(p) == w.key(folder) }) { out.push(folder.clone()) } }
+    out
+}
+
+fn World.make_file(mut w: World, path: str, length: u64) {
+    w.files_made += 1
+    w.put_file(path, DiskFile { length, number: w.files_made, modified: w.now.ms * 1_000_000 })
+}
+
+/// As `sight_of`.
+fn World.sight(w: World, path: str) -> Option<Sight> {
+    let f = w.disk.get_view(w.key(path))?
+    if f.is_folder { .None } else { .Some(Sight { length: f.length, modified: f.modified, number: f.number }) }
+}
+
+fn World.put_file(mut w: World, path: str, move f: DiskFile) {
+    w.must_be_ours(path)
+    w.disk.insert(w.key(path), move f)
+}
+
+fn World.must_be_ours(mut w: World, path: str) {
+    if w.strange.contains(w.key(path)) { w.blame("$path belongs to somebody else") }
+}
+
+fn World.has_file(w: World, path: str) -> bool { w.disk.contains(w.key(path)) }
+
+pub fn World.on_file(mut w: World, path: str, f: |mut DiskFile| -> () from { f }) { let _ = w.disk.modify(w.key(path), f) }
+
+/// Brings what was written to the disk.
+pub fn World.keep(mut w: World) {
+    let places: Vec<Place> = [Place { flow: l.flow, lane: l.lane, at: l.at } for l in w.lanes if !l.cipher]
+    for f in mut w.flows { places.append_copy(std.mem.take(mut f.ended)) }
+    for path in [f.path.clone() for f in w.flows] { w.on_file(path) { mut file => for b in mut file.bits { b.safe = true } } }
+    if places.len() > 0 { w.reports.push(.Kept(places)) }
+}
+
+pub fn DiskFile.cut(mut f: DiskFile, length: u64) {
+    f.length = std.num.min(f.length, length)
+    f.bits = [Bit { until: std.num.min(b.until, length), ..b } for b in f.bits if b.from < length]
+}
+
+pub fn DiskFile.write(mut f: DiskFile, bit: Bit) {
+    if bit.from == bit.until { return }
+    let out: Vec<Bit> = []
+    for b in f.bits {
+        if b.until <= bit.from || b.from >= bit.until {
+            out.push(b)
+            continue
+        }
+        if b.flow == bit.flow && bit.flow != 0 { f.clash = true }
+        if b.from < bit.from { out.push(Bit { until: bit.from, ..b }) }
+        if b.until > bit.until { out.push(Bit { from: bit.until, source: b.source + (bit.until - b.from), ..b }) }
+    }
+    out.push(bit)
+    out.sort_by { a, b => a.from.cmp(b.from) }
+    f.bits = move out
+    f.length = std.num.max(f.length, bit.until)
+}
+
+/// What is in it, as few pieces as possible: from, until, tag, source.
+pub fn DiskFile.content(f: DiskFile) -> Vec<(u64, u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64, u64)> = []
+    for b in f.bits {
+        let n = out.len()
+        if n > 0 && out[n - 1].1 == b.from && out[n - 1].2 == b.tag && out[n - 1].3 + (b.from - out[n - 1].0) == b.source {
+            out[n - 1].1 = b.until
+        } else {
+            out.push((b.from, b.until, b.tag, b.source))
+        }
+    }
+    out
+}
+
+pub fn World.length_of(w: World, path: str) -> Option<u64> { if w.disk.get_view(w.key(path)) is .Some(f) { .Some(f.length) } else { .None } }
+
+pub fn World.free_name(w: World, folder: str, name: str) -> str {
+    let n: u64 = 1
+    while w.has_file(path_in(folder, numbered_name(name, n))) { n += 1 }
+    numbered_name(name, n)
+}
+
+/// Not every system lets a file go that somebody writes.
+fn World.must_be_closed(mut w: World, path: str) { if w.flows.any({ f => w.key(f.path) == w.key(path) }) { w.blame("$path is open") } }
+
+pub fn World.do_job_of(mut w: World, lane: u64, move job: Job) {
+    match move job {
+        .Append { lines, .. } => {
+            w.must_be_silent(lines.view_of().to_str() ?? "", "the ledger")
+            let ok = !w.is_unlucky() && !w.ledger_stuck
+            if ok { w.ledger.push_bytes(w.held_lines.view_of()) }
+            if ok { w.ledger.push_bytes(lines.view_of()) } else { w.held_lines.push_bytes(lines.view_of()) }
+            if ok { w.held_lines.clear() }
+            w.done[lane].push(.Appended { ok })
+        }
+        .Save { file, text, .. } => {
+            w.must_be_silent(text, "a file")
+            if file is .Settings { w.saved_settings = text } else { w.saved_realm = text }
+            w.done[lane].push(.Saved { file, ok: true })
+        }
+        .Claim { id, claim } => {
+            let end = w.claim(claim)
+            if w.tells { w.tale.push("claimed $id $end") }
+            w.done[lane].push(.Claimed { id, end })
+        }
+        .Place { id, part, folder, name, over } => {
+            let other = if over is .Some(_) && w.sight(path_in(folder, name)) == over { name } else { w.free_name(folder, name) }
+            w.must_be_closed(part)
+            let file = w.take_file(part)
+            if move file is .Some(f) {
+                if w.e.run_with(id) is .Some(i) { w.arrives(w.e.runs[i].id, path_in(folder, other)) }
+                w.put_file(path_in(folder, other), move f)
+                w.done[lane].push(.Placed { id, end: .Ok(other) })
+            } else {
+                w.done[lane].push(.Placed { id, end: .Err(trouble_with(.Disk, .None)) })
+            }
+        }
+        .Look { files, why } => w.done[lane].push(.Looked { files: [(f.0, f.1.clone(), w.sight(f.1)) for f in files], why })
+        .Drop { own } => if w.sight(own.path) is .Some(seen) && own.sign.fits(seen) {
+            w.must_be_closed(own.path)
+            let _ = w.take_file(own.path)
+        }
+        .DropPieces { path } => {
+            for p in w.disk.keys() {
+                if folder_of(p) != w.key(path) || !is_piece_name(leaf_of(p)) { continue }
+                w.must_be_closed(p)
+                let _ = w.take_file(p)
+            }
+            if !(w.disk.keys().any { p => folder_of(p) == w.key(path) }) { let _ = w.folders.remove(path) }
+        }
+        .Move { id, own, folder, name } => {
+            let from = own.path.clone()
+            if !(w.sight(from) is .Some(seen) && own.sign.fits(seen)) { return w.done[lane].push(.Moved { id, end: .None }) }
+            let other = w.free_name(folder, name)
+            w.must_be_closed(from)
+            let file = w.take_file(from)
+            if move file is .Some(f) {
+                let to = path_in(folder, other)
+                if w.e.moving.find_index({ m => m.number == id }) is .Some(i) {
+                    let of = w.e.moving[i].id
+                    w.moved.push((of, w.key(from)))
+                    w.arrives(of, to)
+                }
+                let number = f.number
+                w.put_file(to, move f)
+                w.done[lane].push(.Moved { id, end: .Some(.Ok((other, number))) })
+            } else {
+                w.done[lane].push(.Moved { id, end: .None })
+            }
+        }
+        .Join { id, piece, target, at } => {
+            let taken = w.take_file(piece)
+            let .Some(p) = taken else { return w.blame("$piece is not there") }
+            if !w.has_file(target) { return w.done[lane].push(.Joined { id, end: .Err(trouble_with(.Disk, .None)) }) }
+            w.on_file(target) { mut file =>
+                for b in p.bits { file.write(Bit { from: at + b.from, until: at + b.until, tag: b.tag, source: b.source, safe: true }) }
+                file.cut(at + p.length)
+            }
+            w.done[lane].push(.Joined { id, end: .Ok(at + p.length) })
+        }
+        .Digest { id, work, path, .. } => w.done[lane].push(.Digested { id, work, end: .Some(if w.sums.get_cloned(path) is .Some(s) { .Ok(s) } else { .Ok("0") }) })
+    }
+}
+
+pub fn World.claim(mut w: World, c: Claim) -> Claimed {
+    if !c.part.path.is_empty() {
+        if w.sight(c.part.path) is .Some(seen) && c.part.sign.fits(seen) {
+            if !c.part.sign.is_empty() { return .Old { length: seen.length } }
+            w.must_be_closed(c.part.path)
+            w.on_file(c.part.path) { mut f => f.cut(0) }
+            return .Old { length: 0 }
+        }
+        if c.whole is .Some(size) && size > 0 && w.length_of(path_in(c.folder, c.name)) == .Some(size) { return .Done { name: c.name.clone() } }
+    }
+    let n: u64 = 1
+    let part = path_in(c.folder, part_name(c.name, c.ending))
+    while w.has_file(part) || w.folders.contains(pieces_folder(part)) {
+        n += 1
+        part = path_in(c.folder, part_name(numbered_name(c.name, n), c.ending))
+    }
+    w.make_file(part, 0)
+    .New { part, number: w.files_made }
+}
+
+/// The file of this download is here now, also when it was moved away from here before.
+fn World.arrives(mut w: World, id: u64, path: str) {
+    let here = w.key(path)
+    w.moved.retain { m => m.0 != id || m.1 != here }
+}

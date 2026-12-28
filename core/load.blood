@@ -1,0 +1,61 @@
+/// Reads what the last run has left on the disk. Whatever cannot be read is put aside, never thrown
+/// away, and a person is told where it is.
+namespace bloodlust_core
+
+pub fn load(hello: Hello, now_ms: i64) -> Loaded needs { std.sys.Fs, std.sys.Random } {
+    let notices: Vec<Notice> = []
+    let folder = hello.download_dir.clone()
+    let stamp = std.num.max(now_ms, 0).to_u64()
+    let settings = load_file(SavedFile.Settings.path(hello.data_dir), "The settings", stamp, mut notices) { text => (try read_settings(text, folder)).ok() }
+        ?? default_settings(folder)
+    let realm = load_file(SavedFile.Realm.path(hello.data_dir), "Your queues, categories and sites", stamp, mut notices) { text => (try read_realm(text)).ok() }
+        ?? default_realm()
+    let (items, last_id) = load_list(ledger_path(hello.data_dir), stamp, mut notices)
+    Loaded { hello: hello.clone(), settings, realm, items, last_id, notices, luck: random_bits(), key: "${std.text.fmt_hex_u64(random_bits(), 16)}${std.text.fmt_hex_u64(random_bits(), 16)}" }
+}
+
+priv fn load_file<T>(path: str, label: str, stamp: u64, mut notices: Vec<Notice>, read: str -> Option<T> from { read }) -> Option<T> needs { std.sys.Fs } {
+    let found: Option<T> = match read_saved(path) {
+        .Missing => return .None
+        .Data(data) => match try data.to_str() {
+            .Ok(text) => read(text)
+            .Err(_) => .None
+        }
+        .Damaged => .None
+    }
+    if found is .None { notices.push(damaged_notice(label, set_aside(path, stamp, false))) }
+    found
+}
+
+/// The list. A line that says nothing costs one change, not the others.
+priv fn load_list(path: str, stamp: u64, mut notices: Vec<Notice>) -> (Vec<Item>, u64) needs { std.sys.Fs } {
+    match read_saved(path) {
+        .Missing => ([], 0)
+        .Damaged => {
+            notices.push(damaged_notice("The list of downloads", set_aside(path, stamp, false)))
+            ([], 0)
+        }
+        .Data(data) => {
+            let folded = fold_ledger(data.view_of())
+            let items: Vec<Item> = Vec.with_capacity(folded.live.len())
+            let odd = folded.damaged
+            for line in folded.live {
+                let read = read_item(data.view_of()[line.from..line.until])
+                if move read is .Some(item) { items.push(move item) } else { odd += 1 }
+            }
+            if odd > 0 { notices.push(damaged_notice("A part of the list", set_aside(path, stamp, true))) }
+            (items, folded.last_id)
+        }
+    }
+}
+
+priv fn damaged_notice(label: str, aside: Option<str>) -> Notice {
+    let hint = if aside is .Some(path) { "What was there is kept in $path." } else { "The file is still in the data folder." }
+    Notice { tone: .Bad, message: "$label could not be read.", hint, action: .None }
+}
+
+priv fn random_bits() -> u64 needs { std.sys.Random } {
+    let bits: u64 = 0
+    for b in std.sys.Random.bytes(8) catch { std.os.Errno { .. } => [] } { bits = bits << 8 | b.to_u64() }
+    bits
+}
