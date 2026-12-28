@@ -186,6 +186,10 @@ priv fn cut_to_nothing(path: str) needs { std.sys.Fs } fails { std.sys.IoError }
     std.sys.Fs.truncate(file, 0)?
 }
 
+/// Whether a new file could not be made because something has its name. Of a folder, Windows says that
+/// it is one.
+priv fn is_taken(why: std.sys.IoKind) -> bool { why is .Exists || why is .IsDir }
+
 /// Makes an empty file with a name that nobody had. Other programs name their files like this too. A
 /// stream that was thrown away may have left its pieces for a moment, and with the name goes their folder.
 priv fn new_file(folder: str, name: str, ending: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -199,7 +203,7 @@ priv fn new_file(folder: str, name: str, ending: bool) -> str needs { std.sys.Fs
                     std.sys.Fs.close_quiet(move fd)
                     return path
                 }
-                .Err(e) => if !(e.kind is .Exists) { fail e }
+                .Err(e) => if !is_taken(e.kind) { fail e }
             }
         }
         n += 1
@@ -250,7 +254,7 @@ priv fn move_new(from: str, to: str) -> bool needs { std.sys.Fs } fails { std.sy
             match move made {
                 .Ok(fd) => std.sys.Fs.close_quiet(move fd)
                 .Err(why) => {
-                    if why.kind is .Exists { return false }
+                    if is_taken(why.kind) { return false }
                     fail why
                 }
             }

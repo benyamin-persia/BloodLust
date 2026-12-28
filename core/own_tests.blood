@@ -148,6 +148,18 @@ priv layer NoLinks(rival: str): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+/// Windows: a new file in the place of a folder is refused because that is a folder, not because
+/// something is there. This disk has no hard links either.
+priv layer Windows(): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.IoError { kind: NO_LINKS, path: "" } }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let there = try std.sys.Fs.lstat(path)
+        if how is .CreateNew && there is .Ok(s) && s.kind is .Dir { fail std.sys.IoError { kind: .IsDir, path: path.clone() } }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
 /// Two folders on two disks. When a copy is whole, somebody has written into `changed`, and `busy`
 /// cannot be removed.
 priv layer TwoDisks(changed: str, busy: str): std.sys.Fs needs { std.sys.Fs } {
@@ -184,6 +196,21 @@ test "without hard links a file still gets only a name that nobody has, whoever 
         // Without the file there is nothing to name, and no empty one is left.
         provide { NoLinks("") } { assert (try place_file(new, dir, "y.bin", .None)) is .Err(_) }
         assert !std.sys.Fs.exists(path_in(dir, "y.bin"))?
+    }
+}
+
+test "a folder that has the name is as much in the way as a file, also on Windows" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bloodlust")?
+        defer t.close_quiet()
+        let dir = t.path().clone()
+        for name in ["x.bin.part", "x.bin"] { std.sys.Fs.create_dir(path_in(dir, name))? }
+        provide { Windows() } {
+            let made = claim_file(Claim { folder: dir.clone(), name: "x.bin", ending: true, part: Own { path: "", sign: .Whole(0) }, whole: .None })
+            assert made is .New { part, .. } && part == path_in(dir, "x (2).bin.part")
+            assert place_file(path_in(dir, "x (2).bin.part"), dir, "x.bin", .None)? == "x (2).bin"
+        }
+        assert std.sys.Fs.list(dir)?.count { f => f.kind is .Dir } == 2 && size_of(path_in(dir, "x (2).bin")) == .Some(0)
     }
 }
 
