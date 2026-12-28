@@ -1,0 +1,502 @@
+/// What a person does to downloads that are in the list.
+namespace bloodlust_core
+
+/// A download that was taken off the list, and the one it stood in front of, or 0.
+pub struct Removed {
+    pub item: Item
+    pub before: u64
+}
+
+/// A file on its way to another folder or name.
+pub struct Moving {
+    pub number: u64
+    pub id: u64
+    pub folder: str
+}
+
+/// An unfinished file that nobody wants any more.
+pub struct Thrown {
+    pub own: Own
+    /// A person may want it back from the trash.
+    pub to_trash: bool
+}
+
+/// Whether it wants to run, now or later.
+pub fn is_going(s: Status) -> bool {
+    match s {
+        .Waiting | .Preparing | .Running | .Retrying | .Finishing => true
+        .Resting | .Paused | .Finished | .Failed => false
+    }
+}
+
+pub fn Engine.pause(mut e: Engine, id: u64) {
+    let .Some(item) = e.list.view(id) else { return }
+    // One that is getting its name is as good as done.
+    if !is_going(item.view.status) || (e.run_of(id) is .Some(i) && e.runs[i].phase is .Place) { return }
+    e.drop_retry(id)
+    e.list.change(id) { mut item =>
+        item.view.status = .Paused
+        item.view.fault = .None
+        item.view.retry_at = 0
+        item.asked = false
+    }
+    e.note(id, "Paused.")
+    e.stop_run(id, .Halt)
+}
+
+priv fn Engine.drop_retry(mut e: Engine, id: u64) {
+    if e.list.view(id) is .Some(item) && item.view.status is .Retrying { let _ = e.retries.remove((item.retry_due, id)) }
+}
+
+/// A person starts it. That works for one in a queue that stands still, too.
+pub fn Engine.resume(mut e: Engine, id: u64) {
+    let .Some(item) = e.list.view(id) else { return }
+    if item.view.status is .Finished { return if item.view.missing { e.restart(id) } }
+    let runs = if item.view.queue is .Some(q) && e.realm.queue(q) is .Some(queue) { queue.running } else { true }
+    e.wake(id, !runs)
+}
+
+priv fn Engine.wake(mut e: Engine, id: u64, asked: bool) {
+    if e.list.view(id) is .Some(item) && (item.view.status is .Preparing || item.view.status is .Running || item.view.status is .Finishing) { return }
+    e.drop_retry(id)
+    e.list.change(id) { mut item =>
+        item.view.status = .Waiting
+        item.view.fault = .None
+        item.view.retry_at = 0
+        item.tries = 0
+        item.asked = asked
+    }
+}
+
+pub fn Engine.resume_all(mut e: Engine) {
+    for id in e.list.order() { if e.list.view(id) is .Some(item) && !(item.view.status is .Finished) { e.wake(id, false) } }
+}
+
+/// Throws away what is there, and starts over. A finished file stays until the new one is whole.
+pub fn Engine.restart(mut e: Engine, id: u64) {
+    let .Some(item) = e.list.view(id) else { return }
+    let (was_finished, missing) = (item.view.status is .Finished, item.view.missing)
+    if was_finished && item.held { return }
+    e.forget_checks(id)
+    let old = item.own_file()
+    e.wake_from_start(id)
+    // When its own file is gone, one with this name is somebody else's.
+    if was_finished && !missing { e.out.push(.Run(.Look { files: [(id, old.path.clone())], why: .Over { id, own: old } })) }
+    e.note(id, "Starting over.")
+    if e.run_of(id) is .Some(_) { return e.stop_run(id, .Erase) }
+    let own = Own { path: "", sign: .Whole(0) }
+    e.list.edit(id, Dirt {}) { mut item => own = item.lose_part() }
+    e.throw_away(own, false)
+}
+
+/// The old file of one that is started over. It is seen before the new one is made, on the same lane.
+priv fn Engine.saw_old(mut e: Engine, id: u64, own: Own, seen: Option<Sight>) {
+    let .Some(s) = seen else { return }
+    if !own.sign.fits(s) { return e.say_strange(own.path) }
+    let one_case = e.list.one_case
+    e.on_item(id) { mut item =>
+        if !(item.view.status is .Finished) && same_path(path_in(item.view.folder, item.view.name), own.path, one_case) { item.over = seen }
+    }
+}
+
+priv fn Engine.wake_from_start(mut e: Engine, id: u64) {
+    let queue: Option<u64> = if e.list.view(id) is .Some(item) { item.view.queue } else { .None }
+    let asked = if queue is .Some(q) && e.realm.queue(q) is .Some(found) { !found.running } else { false }
+    e.drop_retry(id)
+    e.list.change(id) { mut item =>
+        item.view.status = .Waiting
+        item.view.fault = .None
+        item.view.retry_at = 0
+        item.view.done = 0
+        item.view.finished = 0
+        item.view.missing = false
+        if item.view.checksum is .Some(sum) { item.view.checksum = .Some(Checksum { found: "", read: .None, ..sum.clone() }) }
+        item.spans = []
+        item.stream = afresh(item.stream)
+        item.same_as = ""
+        item.elsewhere = false
+        item.looked = 0
+        item.tries = 0
+        item.asked = asked
+    }
+}
+
+/// Takes them off the list. With `files`, what they wrote goes to the trash.
+pub fn Engine.remove(mut e: Engine, ids: Vec<u64>, files: bool) {
+    let going: Set<u64> = Set.new()
+    let one: u64 = 0
+    for id in ids { if e.list.at(id) is .Some(_) && !(e.moving.any { m => m.id == id }) && going.insert(id) { one = id } }
+    if going.len() == 0 { return }
+    e.forget_undo()
+    // From the end, so that each one knows who stays behind it.
+    let order: Vec<u64> = if going.len() == 1 { [one, e.list.after(one)] } else { e.list.order() }
+    order.reverse()
+    let before: u64 = 0
+    for id in order {
+        if !going.contains(id) {
+            before = id
+            continue
+        }
+        e.take_from_list(id, before, files)
+    }
+    e.undo.reverse()
+    let what = if e.undo.len() == 1 { "\"${e.undo[0].item.view.name}\" is off the list." } else { "${e.undo.len()} downloads are off the list." }
+    e.notice(.Info, what, if files { "Their files are in the trash." } else { "" }, .UndoRemove)
+}
+
+/// Takes one off the list for another one that comes in its place. An unfinished file goes to the
+/// trash, a finished one stays until it is replaced.
+pub fn Engine.replace(mut e: Engine, id: u64) {
+    let .Some(item) = e.list.view(id) else { return }
+    if e.moving.any({ m => m.id == id }) { return }
+    let files = !(item.view.status is .Finished)
+    e.forget_undo()
+    e.take_from_list(id, 0, files)
+}
+
+priv fn Engine.take_from_list(mut e: Engine, id: u64, before: u64, files: bool) {
+    e.drop_retry(id)
+    e.forget_checks(id)
+    let _ = e.logs.remove(id)
+    let .Some(item) = e.list.take(id) else { return }
+    let own = if item.view.status is .Finished { item.own_file() } else { item.own_part() }
+    let (finished, missing) = (item.view.status is .Finished, item.view.missing)
+    item.view.status = status_at_rest(item.view.status)
+    let runs = e.run_of(id) is .Some(_)
+    // When it comes back, its file is there only if the trash has not taken it.
+    if files && finished { item.view.missing = true }
+    if files && !runs && !finished {
+        let _ = item.lose_part()
+    }
+    // The file has forgotten it. If it comes back, that has to be said again.
+    item.line = 0
+    e.undo.push(Removed { item: move item, before })
+    e.gone.push(id)
+    if runs { return e.stop_run(id, if files { .Trash } else { .Halt }) }
+    if !files { return }
+    if !finished { e.throw_away(own, true) } else if !missing { e.trash(own) }
+}
+
+/// Throws away an unfinished file, and the pieces for it.
+pub fn Engine.throw_away(mut e: Engine, own: Own, to_trash: bool) {
+    if own.path.is_empty() { return }
+    e.thrown.push(Thrown { own: own.clone(), to_trash })
+    e.clear_away()
+}
+
+/// A claim that is not answered yet may have made a new file in the place of one that was gone. So
+/// nothing goes before the answer, and `Engine.claimed` keeps the new file.
+pub fn Engine.clear_away(mut e: Engine) {
+    if e.runs.any({ r => r.phase is .Claim }) { return }
+    for t in std.mem.take(mut e.thrown) {
+        e.out.push(.Run(.DropPieces { path: pieces_folder(t.own.path) }))
+        if t.to_trash { e.trash(t.own) } else { e.out.push(.Run(.Drop { own: t.own.clone() })) }
+    }
+}
+
+/// Puts one of our files into the trash, once somebody has seen that it still is one.
+pub fn Engine.trash(mut e: Engine, own: Own) { e.out.push(.Run(.Look { files: [(0, own.path.clone())], why: .Trash(own.clone()) })) }
+
+priv fn Engine.trash_seen(mut e: Engine, own: Own, seen: Option<Sight>) {
+    match seen {
+        .Some(s) if own.sign.fits(s) => e.ask(.Trash { path: own.path.clone() }, .Trash { path: own.path.clone(), length: s.length })
+        .Some(_) => e.say_strange(own.path)
+        // It is where it should be.
+        .None => e.trashed(own.path, .Done)
+    }
+}
+
+priv fn Engine.say_strange(mut e: Engine, path: str) {
+    e.notice(.Info, "\"${leaf_of(path)}\" stays where it is.", "It is not the file any more that was downloaded: it was changed, or another one has its place.", .None)
+}
+
+pub fn Engine.looked_at(mut e: Engine, files: Vec<(u64, str, Option<Sight>)>, why: LookWhy) {
+    match why {
+        .Finished => e.files_looked(files)
+        .Draft => e.draft_files(files)
+        .Trash(own) => for f in files { e.trash_seen(own, f.2) }
+        .Over { id, own } => for f in files { e.saw_old(id, own, f.2) }
+    }
+}
+
+/// The file is in the trash, or could not be put there. Its download may be back in the list.
+pub fn Engine.trashed(mut e: Engine, path: str, move reply: HostReply) {
+    if reply is .Failed(t) && t.kind is .Changed { e.say_strange(path) } else if reply is .Failed(t) && !(t.kind is .Disk) { e.notice(.Bad, "A file could not be put into the trash.", "It is still where it was.", .None) }
+    if e.list.finished_at(folder_of(path), leaf_of(path)) is .Some(id) {
+        // Whatever is there now, its own file is not, unless the look finds one that fits.
+        if reply is .Done { e.list.change(id) { mut item => item.view.missing = true } }
+        e.out.push(.Run(.Look { files: [(id, path.clone())], why: .Finished }))
+    }
+}
+
+/// What was removed before cannot come back any more.
+pub fn Engine.forget_undo(mut e: Engine) {
+    let removed = std.mem.take(mut e.undo)
+    for r in move removed {
+        let Removed { item, .. } = move r
+        let id = item.view.id
+        e.parting.push(move item)
+        if e.run_of(id) is .None { e.part_with(id) }
+    }
+}
+
+/// Its password goes, and the unfinished file that nobody can go on with.
+pub fn Engine.part_with(mut e: Engine, id: u64) {
+    let .Some(i) = e.parting.find_index({ x => x.view.id == id }) else { return }
+    let item = e.parting.swap_remove(i) catch { NotFound => return }
+    if item.has_password { e.keep_secret(download_secret(id), "") }
+    e.throw_away(item.own_part(), false)
+}
+
+pub fn Engine.undo_remove(mut e: Engine) {
+    let block: Vec<u64> = []
+    let before: u64 = 0
+    let removed = std.mem.take(mut e.undo)
+    let finished: Set<u64> = Set.new()
+    for r in move removed {
+        let Removed { item, before: next } = move r
+        if next != before { e.put_block(std.mem.take(mut block), before) }
+        before = next
+        block.push(item.view.id)
+        let (id, has_file) = (item.view.id, item.view.status is .Finished && !item.view.missing)
+        if item.view.status is .Finished { finished.insert(id) }
+        if !item.part.is_empty() && e.list.with_part(item.part, item.view.id) is .Some(_) { let _ = item.lose_part() }
+        e.list.add(move item)
+        // Whoever was going to write over it does not any more.
+        if has_file { e.took_place(id) }
+    }
+    e.put_block(move block, before)
+    // Nobody has watched their files in the meantime.
+    e.look_for({ i => finished.contains(i.view.id) })
+}
+
+priv fn Engine.put_block(mut e: Engine, move ids: Vec<u64>, before: u64) { if before != 0 { e.reorder(ids, .Some(before)) } }
+
+pub fn Engine.clear_finished(mut e: Engine) {
+    e.remove([i.view.id for i in e.list.items if i.view.status is .Finished], false)
+}
+
+pub fn Engine.reorder(mut e: Engine, ids: Vec<u64>, before: Option<u64>) {
+    if ids.is_empty() { return }
+    e.list.shift(ids, before)
+    move_line(ids, before, mut e.log_moves)
+    e.dirty.order = true
+}
+
+pub fn Engine.set_queue(mut e: Engine, ids: Vec<u64>, queue: Option<u64>) {
+    if queue is .Some(q) && e.realm.queue(q) is .None { return }
+    for id in ids {
+        let .Some(item) = e.list.view(id) else { continue }
+        if item.view.queue == queue { continue }
+        e.list.change(id) { mut item =>
+            item.view.queue = queue
+            item.asked = false
+        }
+        // It has the place and the limit of the old one.
+        e.put_back(id)
+    }
+}
+
+/// Where files of a category go.
+pub fn Engine.folder_for(e: Engine, category: Option<u64>) -> str {
+    let base = e.settings.downloads.folder.clone()
+    if !e.settings.downloads.sort_into_categories { return base }
+    if category is .Some(id) && e.realm.category(id) is .Some(c) { folder_in(base, c.folder) } else { base }
+}
+
+pub fn Engine.set_category(mut e: Engine, ids: Vec<u64>, category: Option<u64>) {
+    let one_case = e.list.one_case
+    for id in ids {
+        let .Some(item) = e.list.view(id) else { continue }
+        // One that has nothing yet goes where the category says.
+        let moves = item.part.is_empty() && !(item.view.status is .Finished) && item.view.folder == e.folder_for(item.view.category)
+        let folder = if moves { e.folder_for(category) } else { item.view.folder.clone() }
+        let name = e.free_name(folder, item.view.name, id)
+        e.list.change(id) { mut item =>
+            item.view.category = category
+            if !(item.view.status is .Finished) { item.goes_to(folder, name, one_case) }
+            item.placed = true
+        }
+    }
+}
+
+pub fn Engine.edit_download(mut e: Engine, id: u64, move change: DownloadChange) {
+    if e.list.at(id) is .None { return }
+    match move change {
+        .Name(name) => e.rename(id, clean_name(name))
+        .Folder(folder) => e.move_to(id, folder)
+        .Url(url) => e.set_url(id, url)
+        .Page(page) => e.list.change(id) { mut item => item.view.page = plain_line(page) }
+        .Headers(headers) => e.list.change(id) { mut item => item.view.headers = clean_headers(headers) }
+        .Login { user, password } => {
+            // Without a new password the old one stays, unless there is no user any more.
+            let gone = user.trim().is_empty()
+            if gone || !password.is_empty() { e.keep_secret(download_secret(id), if gone { "" } else { password }) }
+            e.list.change(id) { mut item =>
+                item.view.user = plain_line(user)
+                item.has_password = !gone && (item.has_password || !password.is_empty())
+            }
+        }
+        .Connections(n) => {
+            e.list.change(id) { mut item => item.view.connections = std.num.min(n, 32) }
+            if e.run_of(id) is .Some(i) { e.go_on(i) }
+        }
+        .Limit(rate) => {
+            e.list.change(id) { mut item => item.view.limit = rate }
+            if e.run_of(id) is .Some(_) { e.limit(download_group(id), rate) }
+        }
+        .Checksum(text) => {
+            let .Some(sum) = e.sum_from(text) else { return }
+            e.list.change(id) { mut item => item.view.checksum = sum.clone() }
+        }
+    }
+}
+
+/// Names of headers and what is in them, without anything that would end the line.
+pub fn clean_headers(headers: Vec<Header>) -> Vec<Header> {
+    [Header { name: plain_line(h.name), value: plain_line(h.value) } for h in headers if !plain_line(h.name).is_empty()]
+}
+
+priv fn Engine.set_url(mut e: Engine, id: u64, url: str) {
+    let .Some(address) = read_address(url) else { return e.notice(.Bad, "This is not a link.", "It has to start with http:// or https://.", .None) }
+    let going = if e.list.view(id) is .Some(item) { is_going(item.view.status) || item.view.status is .Failed } else { false }
+    let bared = e.lead_to(id, address.url)
+    if !address.user.is_empty() { e.edit_download(id, .Login { user: address.user, password: address.password }) } else if bared {
+        e.notice(.Info, "Its login stays behind.", "The login and the cookies were given for the old link only. If the new one wants a login, enter it again.", .Show { id })
+    }
+    // A new link is there to go on with it.
+    if going { e.resume(id) }
+}
+
+/// Gives it another address, at which it rests. Secrets that are not for that one are forgotten, and
+/// it answers whether there were any.
+pub fn Engine.lead_to(mut e: Engine, id: u64, url: str) -> bool {
+    let .Some(item) = e.list.view(id) else { return false }
+    let bared = item.has_secrets() && !is_home(item.view.url, url)
+    if bared && item.has_password { e.keep_secret(download_secret(id), "") }
+    e.forget_list(id)
+    e.put_back(id)
+    e.list.change(id) { mut item =>
+        item.elsewhere = item.elsewhere || item.view.url != url
+        item.looked = 0
+        if bared {
+            item.view.headers.retain { h => goes_along(h.name, item.view.url, url) }
+            item.view.user = ""
+            item.has_password = false
+        }
+        item.view.url = url.clone()
+    }
+    bared
+}
+
+priv fn Engine.rename(mut e: Engine, id: u64, name: str) {
+    let item = if e.list.view(id) is .Some(found) { found.to_owned() } else { return }
+    if item.view.name == name { return }
+    // Without a file there is only the name to change.
+    if item.view.status is .Finished && !item.view.missing { return e.move_file_of(id, item.own_file(), item.view.folder, name) }
+    let free = e.free_name(item.view.folder, name, id)
+    let one_case = e.list.one_case
+    e.list.change(id) { mut item =>
+        item.goes_to(item.view.folder.clone(), free, one_case)
+        item.named = true
+    }
+}
+
+priv fn Engine.move_to(mut e: Engine, id: u64, folder: str) {
+    let to = folder_in(e.settings.downloads.folder, folder)
+    let item = if e.list.view(id) is .Some(found) { found.to_owned() } else { return }
+    if to == item.view.folder { return }
+    if item.view.status is .Finished && !item.view.missing { return e.move_file_of(id, item.own_file(), to, item.view.name) }
+    if e.run_of(id) is .Some(_) { return e.notice(.Info, "Pause it first.", "The folder cannot change while the file is being written.", .Show { id }) }
+    // Pieces that are not in the file yet are fetched again in any case.
+    if !item.part.is_empty() {
+        e.out.push(.Run(.DropPieces { path: pieces_folder(item.part) }))
+        return e.move_file_of(id, item.own_part(), to, leaf_of(item.part))
+    }
+    let free = e.free_name(to, item.view.name, id)
+    let one_case = e.list.one_case
+    e.list.change(id) { mut item =>
+        item.goes_to(to, free, one_case)
+        item.placed = true
+    }
+}
+
+/// Moves what is there on a lane of its own. Until that is done, nothing else touches it.
+priv fn Engine.move_file_of(mut e: Engine, id: u64, own: Own, folder: str, name: str) {
+    if e.list.view(id) is .Some(item) && item.held { return }
+    let number = e.number()
+    e.forget_checks(id)
+    e.moving.push(Moving { number, id, folder: folder.clone() })
+    e.list.edit(id, Dirt {}) { mut item => item.held = true }
+    e.out.push(.Run(.Move { id: number, own: own.clone(), folder: folder.clone(), name: name.clone() }))
+}
+
+/// The file of `id` stands in a place that was free. Whoever is said to have a file there has lost it,
+/// also one that may still come back to the list.
+pub fn Engine.took_place(mut e: Engine, id: u64) {
+    let .Some(item) = e.list.view(id) else { return }
+    let (folder, name, one_case) = (item.view.folder.clone(), item.view.name.clone(), e.list.one_case)
+    for r in mut e.undo { if r.item.has_file_at(folder, name, one_case) { r.item.lose_place() } }
+    while e.list.owner_of(folder, name, id) is .Some(old) { e.list.change(old) { mut item => item.lose_place() } }
+}
+
+pub fn Engine.moved_file(mut e: Engine, number: u64, move end: Option<Result<(str, u64), Trouble>>) {
+    let .Some(i) = e.moving.find_index({ m => m.number == number }) else { return }
+    let m = e.moving.swap_remove(i) catch { NotFound => return }
+    let one_case = e.list.one_case
+    e.list.edit(m.id, Dirt {}) { mut item => item.held = false }
+    match move end {
+        .Some(.Err(trouble)) => {
+            let (fault, _) = judge(trouble, false)
+            e.notice(.Bad, "The file stays where it was. ${fault.title}.", fault.hint, .Show { id: m.id })
+            // It may be gone.
+            e.look_for({ i => i.view.id == m.id })
+        }
+        .None => {
+            let path = ""
+            e.list.change(m.id) { mut item => if item.view.status is .Finished { path = item.own_file().path } else {
+                // Nothing of its own is there, so it goes without.
+                path = item.lose_part().path
+                item.goes_to(m.folder, item.view.name.clone(), one_case)
+                item.placed = true
+            } }
+            e.say_strange(path)
+            e.look_for({ i => i.view.id == m.id })
+            return
+        }
+        .Some(.Ok((name, at))) => e.list.change(m.id) { mut item =>
+            if item.view.status is .Finished { item.goes_to(m.folder, name, one_case) } else {
+                item.goes_to(m.folder, item.view.name.clone(), one_case)
+                item.part = path_in(m.folder, name)
+                item.part_number = at
+            }
+            item.placed = true
+        }
+    }
+    if e.list.view(m.id) is .Some(item) && item.view.status is .Finished { e.took_place(m.id) }
+}
+
+/// Sees which finished files are still there.
+pub fn Engine.look_for_files(mut e: Engine) { e.look_for({ _ => true }) }
+
+priv fn Engine.look_for(mut e: Engine, wanted: Item -> bool from { wanted }) {
+    let files = [(i.view.id, path_in(i.view.folder, i.view.name)) for i in e.list.items if i.view.status is .Finished && wanted(i)]
+    if files.len() > 0 { e.out.push(.Run(.Look { files, why: .Finished })) }
+}
+
+pub fn Engine.files_looked(mut e: Engine, files: Vec<(u64, str, Option<Sight>)>) {
+    let gone: Vec<u64> = []
+    for f in files {
+        let .Some(item) = e.list.view(f.0) else { continue }
+        // It may have been moved or started over since.
+        if !(item.view.status is .Finished) || item.held || path_in(item.view.folder, item.view.name) != f.1 { continue }
+        // One that was missing may see another file in its old place.
+        let back = f.2 is .Some(s) && item.own_file().sign.fits(s) && e.list.owner_of(item.view.folder, item.view.name, f.0) is .None
+        let missing = f.2 is .None || (item.view.missing && !back)
+        if missing && e.settings.downloads.forget_missing { gone.push(f.0) }
+        if item.view.missing == missing { continue }
+        e.list.change(f.0) { mut item => item.view.missing = missing }
+        if !missing { e.took_place(f.0) }
+    }
+    if gone.len() > 0 { e.remove(gone, false) }
+}

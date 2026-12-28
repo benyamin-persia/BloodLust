@@ -1,0 +1,138 @@
+/// `realm.json`: queues, categories and sites, and what the core has to remember about time.
+namespace bloodlust_core
+
+/// When a queue last started by itself, and when it has to stop.
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct Mark {
+    pub queue: u64
+    /// The start that it has acted on, so that a person who stops it is not overruled.
+    pub started: i64
+    pub stop_at: Option<i64>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Realm {
+    pub queues: Vec<Queue>
+    pub categories: Vec<Category>
+    pub sites: Vec<Site>
+    pub marks: Vec<Mark>
+    /// Ids are never used twice.
+    pub last_id: u64
+    /// When it was last asked for a newer version.
+    pub asked_update: i64
+}
+
+pub fn default_realm() -> Realm {
+    let categories = default_categories()
+    let night = Schedule { on: false, days: Vec.filled(7, true), from: 23 * 60, until: .Some(7 * 60) }
+    let later = Queue {
+        id: 100, name: "Later", at_once: 2, running: false, schedule: night, stop_when_empty: false, limit: 0, after: .Nothing,
+    }
+    Realm { queues: [later], categories, sites: [], marks: [], last_id: 100, asked_update: 0 }
+}
+
+/// Name, sign and endings of the categories that there are at first.
+priv const KINDS: [(str, str, str); 7] = [
+    ("Archives", "archive", "zip rar 7z tar gz tgz bz2 xz zst lz4 tar.gz tar.bz2 tar.xz tar.zst cab ar cpio"),
+    ("Programs", "program", "exe msi msix deb rpm appimage flatpak snap apk pkg jar run sh bat xpi crx whl"),
+    ("Video", "film", "mp4 mkv webm avi mov m4v wmv flv ts m2ts mpg mpeg ogv 3gp srt vtt ass"),
+    ("Music", "music", "mp3 flac m4a aac ogg opus wav wma aiff alac mid midi m4b"),
+    ("Pictures", "picture", "jpg jpeg png gif webp avif svg bmp tif tiff heic ico psd raw cr2 nef"),
+    ("Documents", "document", "pdf epub mobi azw3 djvu doc docx odt rtf txt md csv xls xlsx ods ppt pptx odp tex"),
+    ("Discs", "disc", "iso img dmg vhd vhdx vmdk qcow2 cue toast"),
+]
+
+/// Whether files of some kind have this ending.
+pub fn is_usual_ending(ending: str) -> bool { KINDS.any { k => k.2.split(" ").any({ e => e == ending }) } }
+
+pub fn default_categories() -> Vec<Category> {
+    let id: u64 = 0
+    let out: Vec<Category> = []
+    for k in KINDS {
+        id += 1
+        out.push(Category { id, name: k.0.clone(), sign: k.1.clone(), folder: k.0.clone(), extensions: k.2.split(" "), sites: [] })
+    }
+    out
+}
+
+pub fn read_realm(text: str) -> Realm fails { Damaged } {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => fail Damaged {} }
+    let read = realm_from(doc.root())
+    match move read {
+        .Some(r) => r
+        .None => fail Damaged {}
+    }
+}
+
+priv fn realm_from(n: std.json.DocNode) -> Option<Realm> {
+    let r = Realm {
+        queues: read_list(n.get("queues")?, { x => read_queue(x) })?
+        categories: read_list(n.get("categories")?, { x => read_category(x) })?
+        sites: read_list(n.get("sites")?, { x => read_site(x) })?
+        marks: read_list(n.get("marks")?, { x => read_mark(x) })?
+        last_id: whole_at(n, "lastId")?
+        asked_update: n.get("askedUpdate")?.as_i64()?
+    }
+    // Whatever somebody has done to the file: an id is never given out again.
+    for q in r.queues { r.last_id = std.num.max(r.last_id, q.id) }
+    for c in r.categories { r.last_id = std.num.max(r.last_id, c.id) }
+    for s in r.sites { r.last_id = std.num.max(r.last_id, s.id) }
+    .Some(r)
+}
+
+priv fn read_mark(n: std.json.DocNode) -> Option<Mark> {
+    .Some(Mark { queue: whole_at(n, "queue")?, started: n.get("started")?.as_i64()?, stop_at: n.get("stopAt")?.as_i64() })
+}
+
+pub fn Realm.queue(r: Realm, id: u64) -> Option<view Queue> from { r } {
+    let i = r.queues.find_index({ q => q.id == id })?
+    .Some(r.queues[i])
+}
+
+pub fn Realm.category(r: Realm, id: u64) -> Option<view Category> from { r } {
+    let i = r.categories.find_index({ c => c.id == id })?
+    .Some(r.categories[i])
+}
+
+/// The rules for an address: those of the site that names it most exactly.
+pub fn Realm.site_of(r: Realm, url: str) -> Option<view Site> from { r } {
+    if r.sites.is_empty() { return .None }
+    let host = host_of(url) ?? ""
+    let best: Option<u64> = .None
+    for i in 0..r.sites.len() {
+        if !is_meant(r.sites[i].host, host, url) { continue }
+        if best is .Some(b) && r.sites[b].host.len() >= r.sites[i].host.len() { continue }
+        best = .Some(i)
+    }
+    .Some(r.sites[best?])
+}
+
+/// The number of its rules, or 0 when there are none for it.
+pub fn Realm.site_id_of(r: Realm, url: str) -> u64 { if r.site_of(url) is .Some(s) { s.id } else { 0 } }
+
+/// The category of a file: one that names its site before one that takes any, and the longest
+/// ending first, so that `tar.gz` wins over `gz`.
+pub fn Realm.category_of(r: Realm, name: str, url: str) -> Option<u64> {
+    let low = std.text.ascii_lower_str(name)
+    let host = host_of(url) ?? ""
+    let best: Option<u64> = .None
+    let best_rank: u64 = 0
+    for c in r.categories {
+        let sited = !c.sites.is_empty()
+        if sited && !(c.sites.any { s => is_meant(s, host, url) }) { continue }
+        // With sites and no endings it takes everything from there.
+        let length: u64 = if sited && c.extensions.is_empty() { 1 } else { 0 }
+        for e in c.extensions { if low.len() > e.len() + 1 && low.ends_with(".$e") { length = std.num.max(length, e.len() + 1) } }
+        let rank = if length == 0 { 0 } else { length + if sited { 1_000u64 } else { 0u64 } }
+        if rank > best_rank {
+            best = .Some(c.id)
+            best_rank = rank
+        }
+    }
+    best
+}
+
+/// Nothing for what is no address.
+pub fn host_of(url: str) -> Option<str> { try { .Some(std.url.parse(url)?.host) } catch { std.Malformed { .. } => .None } }

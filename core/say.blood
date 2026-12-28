@@ -1,0 +1,26 @@
+/// Writes what the core says, one line of JSON for each event. The names in the lines are those of
+/// `protocol.blood`.
+namespace bloodlust_core
+
+/// Appends the line of `event`, with its end.
+pub fn write_event(event: Event, mut line: std.bytes.Bytes) {
+    match event {
+        .Order(ids) => put(mut line, "order", ids)
+        .Draft(draft) => put(mut line, "draft", draft)
+        .Queues(all) => put(mut line, "queues", all)
+        .Categories(all) => put(mut line, "categories", all)
+        .Sites(all) => put(mut line, "sites", all)
+        .Omen(omen) => put(mut line, "omen", omen)
+        .Countdown(last) => put(mut line, "countdown", last)
+        .Vein(order) => put(mut line, "vein", order)
+        .Ready { .. } | .Downloads { .. } | .Pulse { .. } | .Detail { .. } | .Settings { .. } | .Notice { .. }
+            | .Update { .. } | .Host { .. } => line.push_str(std.json.encode(event))
+    }
+    line.push_byte('\n')
+}
+
+priv fn put<T: std.Json>(mut line: std.bytes.Bytes, name: str, value: T) {
+    line.push_str("{\"$name\":")
+    line.push_str(std.json.encode(value))
+    line.push_byte('}')
+}

@@ -1,0 +1,118 @@
+namespace bloodlust_core
+
+test "any text becomes a safe name" {
+    let rows: [(str, str); 24] = [
+        ("a.zip", "a.zip"), ("../bad:item?.mp3", "_bad_item_.mp3"), ("CON", "_CON"), ("con.txt", "_con.txt"),
+        ("Lpt9 .x", "_Lpt9 .x"), ("COM\u{b9}", "_COM\u{b9}"), ("COM10", "COM10"), ("Console", "Console"), ("   ...   ", "download"),
+        ("", "download"), ("..", "download"), (".hidden", "hidden"), ("Mr. Smith vs. Dr. No.", "Mr. Smith vs. Dr. No"),
+        ("a\tb\nc\u{7f}\u{0}", "a_b_c__"), ("AC/DC \\ <live> |\"*\"|", "AC_DC _ _live_ _____"), ("photo\u{202e}gpj.exe", "photo_gpj.exe"),
+        ("$$HOME %PATH% ~", "$$HOME %PATH% ~"), ("--exec id", "--exec id"), ("Привет 你好 😀.iso", "Привет 你好 😀.iso"),
+        (" spaced ", "spaced"), ("a . . ", "a"), ("nul.tar.gz", "_nul.tar.gz"), ("aux ", "_aux"), ("\u{feff}a", "_a"),
+    ]
+    for r in rows { assert clean_name(r.0) == r.1 }
+}
+
+test "a long name keeps its ending, and nothing is cut in two" {
+    let long = clean_name("${"a".repeat(400)}.tar.gz")
+    assert long.len() == 240 && long.ends_with("a.tar.gz")
+    assert clean_name("${"é".repeat(200)}.zip").len() == 240
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"
+    assert clean_name("${family.repeat(50)}.zip") == "${family.repeat(13)}.zip"
+    assert clean_name("con${" ".repeat(300)}b") == "_con"
+    let second = numbered_name(long, 2)
+    assert second.len() == 240 && second.ends_with("a (2).tar.gz")
+}
+
+/// Pieces that names go wrong with, between any text at all.
+priv fn odd_text(mut t: std.Tape) -> str {
+    let pieces: [str; 15] = ["/", "\\", "..", ".", " ", "con", "LPT1", ":", "\u{202e}", "\u{0}", "😀", "é", "aux.", ".tar.gz", "%41"]
+    let out = ""
+    for _ in 0..t.pick(12) { out.push(pieces[t.pick(15)]) }
+    out.push(t.utf8(if t.pick(4) == 0 { 700 } else { 10 }))
+    for _ in 0..t.pick(4) { out.push(pieces[t.pick(15)]) }
+    out
+}
+
+priv fn is_safe(name: str) -> bool {
+    if name.is_empty() || name.len() > 241 || name.ends_with(".") || name.ends_with(" ") || name.starts_with(" ") || name.starts_with(".") {
+        return false
+    }
+    for c in name.chars() {
+        if c < ' ' || c == 127 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || c == 0x202e {
+            return false
+        }
+    }
+    let stem = std.text.upper(name.split(".")[0].trim())
+    stem != "CON" && stem != "AUX" && stem != "LPT1"
+}
+
+test "every name is safe on all systems, and cleaning it again changes nothing" {
+    let (short, changed) = (0u64, 0u64)
+    for seed in 0..300u64 {
+        let t = std.tape.fresh(seed)
+        for _ in 0..8 {
+            let text = odd_text(mut t)
+            let name = clean_name(text)
+            if name.len() + 100 < text.len() { short += 1 }
+            if name != text { changed += 1 }
+            assert is_safe(name) && clean_name(name) == name
+            let other = numbered_name(name, 2 + t.pick(500))
+            assert is_safe(other) && ending_of(other) == ending_of(name) && other != name
+            assert is_safe(file_name(NameHints { disposition: odd_text(mut t), given: odd_text(mut t), url: odd_text(mut t), media: "text/html" }))
+            assert is_safe(file_name(NameHints { disposition: "a; filename=\"$text\"", url: "https://example.org/$text" }))
+        }
+    }
+    // The cases reach what they are for.
+    assert short > 20 && changed > 200
+}
+
+test "endings" {
+    let rows: [(str, str); 22] = [("The.Crypt.2023", ""), ("a.zip.001", "zip.001"), ("a.tar.gz.2", "tar.gz.2"), ("lib.so.6", "so.6"), ("a.001", "001"), ("a.12", ""), ("Report v1.5", ""), ("setup-1.2.3", ""),
+        ("Statement 12.2026", ""), ("2401.01234", ""),
+        ("a.zip", "zip"), ("a.TAR.GZ", "tar.gz"), ("a.7z", "7z"), ("a", ""), ("a.", ""), ("v1.0 final", ""),
+        ("a.b.c", "c"), ("tar.gz", "gz"), (".tar.gz", "gz"), ("a.part01.rar", "rar"), ("a.thisisnotanendingatall", ""), ("é.ä", "")]
+    for r in rows { assert ending_of(r.0) == r.1 }
+    assert numbered_name("a.tar.gz", 3) == "a (3).tar.gz" && numbered_name("a", 2) == "a (2)" && numbered_name("a.zip", 1) == "a.zip"
+    assert numbered_name("Report v1.5", 2) == "Report v1.5 (2)" && numbered_name("a.zip.001", 2) == "a (2).zip.001"
+}
+
+test "the name that a server gives" {
+    let rows: [(str, str); 24] = [
+        ("attachment; filename=\"a b.zip\"", "a b.zip"), ("attachment; filename=a.zip", "a.zip"), ("attachment;filename=a.zip;size=3", "a.zip"),
+        ("attachment; filename=\"a\\\"b.zip\"", "a\"b.zip"), ("attachment; filename=\"a;b=c.zip\"", "a;b=c.zip"),
+        ("attachment; filename*=UTF-8''%e2%82%ac%20rates.txt; filename=\"EURO rates.txt\"", "€ rates.txt"),
+        ("attachment; filename=\"EURO rates.txt\"; filename*=utf-8'en'%e2%82%ac%20rates.txt", "€ rates.txt"),
+        ("attachment; filename*=iso-8859-1'en'%A3%20rates", "£ rates"), ("attachment; filename*=UTF-8''%ff; filename=b.zip", "b.zip"),
+        ("attachment; filename*=x''a; filename=b.zip", "b.zip"), ("inline", ""), ("", ""), ("attachment; filename=", ""), ("attachment; filename=\"", ""),
+        ("attachment; filename=\"a", "a"), ("attachment; filename=\"Ã¤.zip\"", "ä.zip"), ("attachment; filename=\"ä.zip\"", "ä.zip"),
+        ("attachment; filename=\"a%20b.zip\"", "a b.zip"), ("attachment; filename=\"100%.zip\"", "100%.zip"), ("attachment; filename=\"../../etc/a\"", "a"),
+        ("attachment; filename=\"C:\\\\in\\\\a.zip\"", "a.zip"), ("attachment; FileName = \"a.zip\"", "a.zip"),
+        ("filename=a.zip", ""), ("attachment; name=x; filename=a.zip", "a.zip"),
+    ]
+    for r in rows { assert disposed_name(r.0) == r.1 }
+}
+
+test "the server knows best, then who gave the link, then the address" {
+    let link = "https://example.org/files/a%20b.zip?x=1/2.rar#y"
+    assert file_name(NameHints { disposition: "attachment; filename=c.iso", given: "d.iso", url: link.clone() }) == "c.iso"
+    assert file_name(NameHints { given: "d.iso", url: link.clone() }) == "d.iso"
+    assert file_name(NameHints { url: link, media: "text/html" }) == "a b.zip"
+    assert file_name(NameHints { url: "https://example.org/", media: "text/html; charset=utf-8" }) == "example.org.html"
+    assert file_name(NameHints { url: "https://example.org/" }) == "example.org"
+    assert file_name(NameHints { url: "https://example.org/a/", media: "application/zip" }) == "example.org.zip"
+    assert file_name(NameHints { url: "https://example.org/get.php?id=3", media: "application/zip" }) == "get.zip"
+    assert file_name(NameHints { url: "https://example.org/get.php?id=3", media: "text/html" }) == "get.php"
+    assert file_name(NameHints { url: "https://example.org/report", media: "Application/PDF" }) == "report.pdf"
+    assert file_name(NameHints { url: "https://example.org/a%2Fb.zip" }) == "b.zip"
+    assert file_name(NameHints { url: "https://example.org/pdf/2401.01234", media: "application/pdf" }) == "2401.01234.pdf"
+    assert file_name(NameHints { given: "Report v1.5", url: "https://example.org/", media: "application/pdf" }) == "Report v1.5.pdf"
+    // A title may have dots, and the type knows what the file is. What is an ending stays one.
+    for (given, media, name) in [("The.Crypt.2023", "video/mp4", "The.Crypt.2023.mp4"), ("Mr.Smith", "application/pdf", "Mr.Smith.pdf"), ("The.Last.Bite", "video/x-matroska", "The.Last.Bite.mkv"),
+        ("a.JPEG", "image/jpeg", "a.JPEG"), ("a.m4v", "video/mp4", "a.m4v"), ("a.webm", "video/mp4", "a.webm"), ("a.docx", "application/zip", "a.docx"), ("a.log", "text/plain", "a.log"),
+        ("a.mp4.001", "video/mp4", "a.mp4.001"), ("a.001", "video/mp4", "a.001"), ("lib.so.6", "application/octet-stream", "lib.so.6"), ("a.tar.gz", "application/gzip", "a.tar.gz"),
+        ("The.Crypt", "", "The.Crypt")] {
+        assert file_name(NameHints { given: given.clone(), url: "https://example.org/", media: media.clone() }) == name
+    }
+    assert file_name(NameHints { given: "a.zip.001", url: "https://example.org/", media: "application/zip" }) == "a.zip.001"
+    assert file_name(NameHints { url: "nonsense" }) == "download"
+}

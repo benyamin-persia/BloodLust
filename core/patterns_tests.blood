@@ -1,0 +1,75 @@
+namespace bloodlust_core
+
+test "a pattern means a host with all below it" {
+    let rows: [(str, str, bool); 14] = [
+        ("example.org", "example.org", true), ("example.org", "cdn.Example.org", true), ("example.org", "badexample.org", false),
+        ("*.example.org", "example.org", false), ("*.example.org", "a.b.example.org", true), ("*", "any.host", true),
+        ("ex*e.org", "example.org", true), ("ex*e.org", "exile.com", false), ("", "example.org", false),
+        ("example.org/files", "example.org", true), ("https://example.org/files/", "example.org", true),
+        ("example.org/other", "example.org", false), ("*/files/*.zip", "example.org", true), ("*/files/*.rar", "example.org", false),
+    ]
+    for r in rows { assert is_meant(r.0, r.1, "https://example.org/files/a.zip") == r.2 }
+    let ports: [(str, str, str, bool); 9] = [
+        ("localhost:8080", "localhost", "http://localhost:8080/x", true), ("localhost:8080", "localhost", "http://localhost/x", false), ("localhost", "localhost", "http://localhost:8080/x", true),
+        ("a.org:443", "a.org", "https://a.org/x", true), ("a.org:80", "a.org", "http://a.org/x", true), ("a.org:80", "a.org", "https://a.org/x", false),
+        ("a.org:81", "b.a.org", "https://b.a.org:81/x:82", true), ("*.a.org:81", "b.a.org", "https://b.a.org:81/x", true), ("*.a.org:82", "b.a.org", "https://b.a.org:81/x", false),
+    ]
+    for (pattern, host, url, meant) in ports { assert is_meant(pattern, host, url) == meant }
+}
+
+/// The meaning of a glob, said as simply as it goes.
+priv fn slow_glob(p: str, t: str) -> bool {
+    if p.is_empty() { return t.is_empty() }
+    if p.byte(0) == '*' { return slow_glob(p[1..], t) || (!t.is_empty() && slow_glob(p, t[1..])) }
+    !t.is_empty() && p.byte(0) == t.byte(0) && slow_glob(p[1..], t[1..])
+}
+
+test "the quick glob is the simple one" {
+    let (yes, no) = (0u64, 0u64)
+    for seed in 0..300u64 {
+        let t = std.tape.fresh(seed)
+        let letters: [str; 4] = ["a", "b", "*", "a"]
+        for _ in 0..60 {
+            let (p, text) = ("", "")
+            for _ in 0..t.pick(7) { p.push(letters[t.pick(4)]) }
+            for _ in 0..t.pick(9) { text.push(letters[t.pick(2)]) }
+            let fits = slow_glob(p, text)
+            if fits && p.contains("*") { yes += 1 }
+            if !fits { no += 1 }
+            assert matches_glob(p, text) == fits
+        }
+    }
+    // The cases reach what they are for.
+    assert yes > 500 && no > 500
+}
+
+test "a link that counts is spelled out" {
+    assert spell_out("a[08-11].rar") == ["a08.rar", "a09.rar", "a10.rar", "a11.rar"]
+    assert spell_out("a[8-11]") == ["a8", "a9", "a10", "a11"]
+    assert spell_out("a[3-1]") == ["a3", "a2", "a1"]
+    assert spell_out("[a-c]") == ["a", "b", "c"]
+    assert spell_out("é{one,two,}[1-2]") == ["éone1", "éone2", "étwo1", "étwo2", "é1", "é2"]
+    // An address of version 6, a list of one, open brackets, and what is no range.
+    for same in ["http://[::1]/a", "a{b}", "a[1-", "a[1-b]", "a[-]", "a[a-F]", "", "a[1]", "{", "a[1-2001]", "a[1-50][1-50]"] {
+        assert spell_out(same) == [same.clone()]
+    }
+    assert spell_out("[1-2000]").len() == 2000 && spell_out("[001-40][1-50]").len() == 2000
+}
+
+test "every choice comes once, and never too many" {
+    let (some, full) = (0u64, 0u64)
+    for seed in 0..600u64 {
+        let t = std.tape.fresh(seed)
+        let pieces: [str; 9] = ["[1-3]", "[a-b]", "{x,y}", "-", "[", "}", "ü", "[09-10]", "[1-900]"]
+        let text = ""
+        for _ in 0..t.pick(6) { text.push(pieces[t.pick(9)]) }
+        let out = spell_out(text)
+        assert out.len() >= 1 && out.len() <= MOST_LINKS
+        if out.len() > 1 { some += 1 }
+        if out == [text.clone()] && std.text.split(text, "[1-900]").len() > 2 { full += 1 }
+        let seen: Set<str> = Set.new()
+        for o in out { assert seen.insert(o.clone()) }
+    }
+    // The cases reach what they are for.
+    assert some > 100 && full > 10
+}

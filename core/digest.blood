@@ -1,0 +1,66 @@
+/// Checksums: how a person writes them, and how the one of a file is worked out.
+namespace bloodlust_core
+
+/// How much of a file is read at once.
+priv const CHUNK: u64 = 1_048_576
+
+priv const LENGTHS: [(Algorithm, u64); 4] = [(.Md5, 32), (.Sha1, 40), (.Sha256, 64), (.Sha512, 128)]
+
+/// Reads what a person has pasted: `sha256:ab12..`, or a line with the name of the file behind it.
+/// The length says which checksum it is, so nobody can choose the wrong one. Nothing when it is none.
+pub fn read_checksum(text: str) -> Option<Checksum> {
+    let low = std.text.ascii_lower_str(text.trim())
+    let from = if find_text(low, ":", 0) is .Some(at) && at < 8 { at + 1 } else { 0 }
+    let hex = (low[from..].trim().split(" "))[0].clone()
+    if !is_made_of(hex, { b => std.enc.is_lower_hex_byte(b) }) { return .None }
+    for l in LENGTHS { if hex.len() == l.1 { return .Some(Checksum { algorithm: l.0, expected: hex, found: "", read: .None }) } }
+    .None
+}
+
+/// Somebody does not want to know any more.
+@derive(std.Eq, std.Show, Copy)
+pub struct Stopped {}
+
+/// The checksum of a file, in lower-case hex. `on_read` hears how far it is and answers whether to
+/// go on.
+pub fn digest_file(path: str, algorithm: Algorithm, on_read: u64 -> bool from { on_read }) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, Stopped } {
+    match algorithm {
+        .Md5 => {
+            let h = Md5 {}
+            read_through(path, { chunk => h.update(chunk) }, on_read)?
+            h.finish()
+        }
+        .Sha1 => {
+            let h = std.crypto.Sha1.new()
+            read_through(path, { chunk => h.update(chunk) }, on_read)?
+            std.enc.hex_str(h.finish())
+        }
+        .Sha256 => {
+            let h = std.crypto.Sha256.new()
+            read_through(path, { chunk => h.update(chunk) }, on_read)?
+            std.enc.hex_str(h.finish())
+        }
+        .Sha512 => {
+            let h = std.crypto.Sha512.new()
+            read_through(path, { chunk => h.update(chunk) }, on_read)?
+            std.enc.hex_str(h.finish())
+        }
+    }
+}
+
+priv fn read_through(path: str, on_chunk: [u8] -> () from { on_chunk }, on_read: u64 -> bool from { on_read })
+    needs { std.sys.Fs } fails { std.sys.IoError, Stopped } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK)
+    let at: u64 = 0
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, at, CHUNK, mut chunk)?
+        if n == 0 { return }
+        on_chunk(chunk.view_of())
+        at += n
+        if !on_read(at) { fail Stopped {} }
+    }
+}

@@ -1,0 +1,104 @@
+/// Which files are ours.
+///
+/// The law: BloodLust writes over, moves and throws away only a file that it has made itself and that
+/// nobody has changed since, or one that a person has seen and said may be written over. Nobody can lock
+/// a file against the rest of the world, so whoever acts looks right before:
+///
+///     a new file           is made with a name that nobody has (`new_file`)
+///     to go on with one    `Sign.Part` (`claim_file`, which cuts one without a safe byte to nothing).
+///                          From then on until the run ends it is ours: the veins write into it, cut it
+///                          and bring it to the disk
+///     its name             is taken only if nobody has it (`move_new`)
+///     to write over one    it is still what was seen when somebody said so (`Item.over`, `place_file`)
+///     to move one          `Sign`, and once more before the old one goes when the disk is another
+///                          (`move_file`)
+///     to throw one away    `Sign` (`drop_file`, `Engine.trash`). The window looks at the length again
+///                          before it goes to the trash
+///     pieces of a stream   the names that we give them, in a folder that was not there before the file.
+///                          The folder goes only when it is empty (`drop_pieces`)
+///     list and settings    are in a folder of our own
+///
+/// What stays open: the moment between the look and the act, a finished file that was changed without
+/// becoming longer or shorter, and a file that somebody has put in the place of an unfinished one that is
+/// gone, when it is as long as that one could be or, before the first safe byte, got its number.
+namespace bloodlust_core
+
+/// A file as it was at one moment.
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct Sight {
+    pub length: u64
+    /// When it was written last, in nanoseconds since 1970.
+    pub modified: i64
+    /// The number that the disk has given it, or 0. Some disks give another one after every start.
+    pub number: u64
+}
+
+/// How to know one of our files.
+@derive(std.Eq, std.Show, Copy)
+pub enum Sign {
+    /// It is finished, and this long.
+    Whole(u64)
+    /// So much of it is on the disk for sure, and it never gets longer than `size`. Before the first safe
+    /// byte its length says nothing: a crash may leave any. Then only its number is a sign.
+    Part { safe: u64, size: Option<u64>, number: u64 }
+}
+
+/// Whether nothing of it is of any use.
+pub fn Sign.is_empty(sign: Sign) -> bool { sign is .Part { safe, .. } && safe == 0 }
+
+pub fn Sign.fits(sign: Sign, seen: Sight) -> bool {
+    match sign {
+        .Whole(length) => seen.length == length
+        .Part { safe, size, number } => if safe > 0 {
+            seen.length >= safe && seen.length <= (size ?? std.u64.MAX)
+        } else { number != 0 && seen.number == number }
+    }
+}
+
+/// One of our files, or none when the path is empty.
+@derive(std.Eq, std.Show)
+pub struct Own {
+    pub path: str
+    pub sign: Sign
+}
+
+/// The finished file of this download.
+pub fn Item.own_file(item: Item) -> Own { Own { path: path_in(item.view.folder, item.view.name), sign: .Whole(item.view.size ?? std.u64.MAX) } }
+
+/// Its unfinished one.
+pub fn Item.own_part(item: Item) -> Own {
+    let safe = if item.stream is .Some(j) { j.length } else if item.spans.is_empty() { 0u64 } else { item.spans[item.spans.len() - 1].until }
+    Own { path: item.part.clone(), sign: .Part { safe, size: if item.view.kind is .Stream { .None } else { item.view.size }, number: item.part_number } }
+}
+
+/// Nothing of it is there any more. Answers what its unfinished file was.
+pub fn Item.lose_part(mut item: Item) -> Own {
+    let own = item.own_part()
+    item.spans = []
+    item.stream = afresh(item.stream)
+    item.view.done = 0
+    item.part = ""
+    item.part_number = 0
+    own
+}
+
+/// Whether a file of this name here is its own: a finished one, or the old one of a download that is
+/// started over.
+pub fn Item.has_file_at(item: Item, folder: str, name: str, one_case: bool) -> bool {
+    let has = if item.view.status is .Finished { !item.view.missing } else { item.over is .Some(_) }
+    has && same_path(item.view.name, name, one_case) && same_path(item.view.folder, folder, one_case)
+}
+
+/// Its file will stand in another place. What is there already is not its own.
+pub fn Item.goes_to(mut item: Item, folder: str, name: str, one_case: bool) {
+    if !same_path(item.view.name, name, one_case) || !same_path(item.view.folder, folder, one_case) { item.over = .None }
+    item.view.folder = folder.clone()
+    item.view.name = name.clone()
+}
+
+/// The file under its name is another one's now.
+pub fn Item.lose_place(mut item: Item) {
+    if item.view.status is .Finished { item.view.missing = true }
+    item.over = .None
+}

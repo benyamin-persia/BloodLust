@@ -1,0 +1,338 @@
+/// What the veins are told to do for a run, and what their reports mean.
+namespace bloodlust_core
+
+/// Slow lanes that are given another connection, in one run.
+priv const MOST_RESCUES: u64 = 3
+/// A lane that has flowed for this long is judged by its speed.
+priv const JUDGE_AFTER: u64 = 5 * SECOND
+
+/// Everything a request for this download needs.
+pub fn Engine.request_for(e: Engine, item: Item) -> Request {
+    let request = e.request_at(item, item.view.url)
+    request.same_as = item.same_as.clone()
+    request
+}
+
+/// The same for another address that belongs to it, as those in a stream do. Its secrets stay at
+/// their host. Another one gets the login of its own rule, but nothing in the open after HTTPS.
+pub fn Engine.request_at(e: Engine, item: Item, url: str) -> Request {
+    let v: view Download = item.view
+    let home = is_home(v.url, url)
+    let headers = [h.clone() for h in v.headers if goes_along(h.name, v.url, url)]
+    let password = if home && item.has_password { e.secrets.get_cloned(download_secret(v.id)) ?? "" } else { "" }
+    let request = e.request(url, headers, v.page, if home { v.user.clone() } else { "" }, password)
+    if home { return request }
+    if is_opened(v.url, url) {
+        request.user = ""
+        request.password = ""
+    }
+    // All of it is asked for under one name.
+    if !(e.realm.site_of(url) is .Some(own) && !own.user_agent.is_empty()) && e.realm.site_of(v.url) is .Some(site) { request.go_as(site) }
+    request
+}
+
+/// Takes the name that the rules of the site want.
+priv fn Request.go_as(mut r: Request, site: Site) {
+    if site.user_agent.is_empty() { return }
+    r.user_agent = site.user_agent.clone()
+    // The host would take the one that a browser has sent with the link.
+    r.headers.retain { h => std.text.ascii_lower_str(h.name) != "user-agent" }
+}
+
+/// Puts the rules for the site in. A login of its own comes before the one for the site.
+pub fn Engine.request(e: Engine, url: str, headers: Vec<Header>, page: str, user: str, password: str) -> Request {
+    let request = Request {
+        url: url.clone(), headers: headers.clone(), user_agent: e.settings.network.user_agent.clone(), referrer: page.clone(),
+        user: user.clone(), password: password.clone(), same_as: "",
+    }
+    if e.realm.site_of(url) is .Some(site) {
+        request.go_as(site)
+        if user.is_empty() && !site.user.is_empty() {
+            request.user = site.user.clone()
+            request.password = if site.has_password { e.secrets.get_cloned(site_secret(site.id)) ?? "" } else { "" }
+        }
+    }
+    request
+}
+
+// Groups of flows that share a limit. Group 0 has all of them.
+
+pub fn download_group(id: u64) -> u64 { id * 4 + 1 }
+
+priv fn queue_group(id: u64) -> u64 { id * 4 + 2 }
+
+priv fn site_group(id: u64) -> u64 { id * 4 + 3 }
+
+/// The groups of a download, each with its limit set.
+pub fn Engine.groups_for(mut e: Engine, id: u64) -> Vec<u64> {
+    let .Some(item) = e.list.view(id) else { return [] }
+    let queue = item.view.queue
+    let site: Option<(u64, u64)> = if e.realm.site_of(item.view.url) is .Some(s) { .Some((s.id, s.limit)) } else { .None }
+    let groups: Vec<u64> = [download_group(id)]
+    e.limit(download_group(id), item.view.limit)
+    if queue is .Some(q) { groups.push(queue_group(q)) }
+    if site is .Some(s) { groups.push(site_group(s.0)) }
+    groups
+}
+
+/// Tells the veins the limit of a group, unless they know it.
+pub fn Engine.limit(mut e: Engine, group: u64, rate: u64) {
+    if (e.limits.get_cloned(group) ?? 0) == rate { return }
+    if rate == 0 { let _ = e.limits.remove(group) } else { e.limits.insert(group, rate) }
+    e.say(.Vein(.Limit { group, rate }))
+}
+
+/// The limits that do not belong to one download, after a change.
+pub fn Engine.set_limits(mut e: Engine) {
+    e.limit(0, if e.settings.downloads.limited { e.settings.downloads.limit } else { 0 })
+    for q in e.realm.queues.clone() { e.limit(queue_group(q.id), q.limit) }
+    for s in e.realm.sites.clone() { e.limit(site_group(s.id), s.limit) }
+}
+
+pub fn Engine.forget_queue_limit(mut e: Engine, id: u64) { e.limit(queue_group(id), 0) }
+
+pub fn Engine.forget_site_limit(mut e: Engine, id: u64) { e.limit(site_group(id), 0) }
+
+/// How many connections a download may have.
+pub fn Engine.connections_of(e: Engine, id: u64) -> u64 {
+    let .Some(item) = e.list.view(id) else { return 1 }
+    let own = item.view.connections
+    let site: u32 = if e.realm.site_of(item.view.url) is .Some(s) { s.connections } else { 0 }
+    let usual = if site > 0 { site } else { e.settings.downloads.connections }
+    std.num.clamp(if own > 0 { own } else { usual }, 1, 32).to_u64()
+}
+
+/// Gives work to free lanes, and closes the file when all of it is there.
+pub fn Engine.go_on(mut e: Engine, i: u64) {
+    if !(e.runs[i].phase is .Fetch) || e.runs[i].stream is .Some(_) { return }
+    if e.runs[i].plan.is_whole() && e.runs[i].plan.lanes() == 0 { return e.close(i, .Finish) }
+    if e.now.ns < e.runs[i].wait_until { return }
+    let id = e.runs[i].id
+    let .Some(item) = e.list.view(id) else { return }
+    let most = if e.runs[i].proven { std.num.min(e.connections_of(id), e.runs[i].most_lanes) } else { 1 }
+    let rules = Rules { lanes: most, smallest: e.settings.downloads.smallest_part, rescue: e.runs[i].rescues < MOST_RESCUES }
+    let paces: Vec<Pace> = []
+    for l in mut e.runs[i].lanes { if e.now.ns - l.since >= JUDGE_AFTER { paces.push(Pace { lane: l.lane, speed: l.speed.read(e.now.ns) }) } }
+    let orders = e.runs[i].plan.next_orders(rules, paces, mut e.last_number)
+    if orders.is_empty() { return }
+    let request = e.request_for(item)
+    let whole = item.view.resumable == .Some(false)
+    let (flow, size) = (e.runs[i].flow, e.runs[i].plan.size())
+    for o in orders {
+        e.say(.Vein(match o {
+            .Draw { lane, from, until } => .Draw {
+                flow, lane, request: request.clone(), from, until: if whole { .None } else { until }, to: from, size, whole, cipher: .None,
+            }
+            .Trim { lane, until } => .Trim { flow, lane, until }
+            .Halt { lane } => {
+                e.runs[i].rescues += 1
+                .Halt { flow, lane }
+            }
+        }))
+    }
+}
+
+/// Runs that waited after a lane has failed.
+pub fn Engine.go_on_waiting(mut e: Engine) {
+    for i in 0..e.runs.len() {
+        let at = e.runs[i].wait_until
+        if at == 0 || at > e.now.ns { continue }
+        e.runs[i].wait_until = 0
+        if e.runs[i].stream is .Some(_) { e.go_on_stream(i) } else { e.go_on(i) }
+    }
+    while e.retries.first_cloned() is .Some(first) && first.0 <= e.now.ns {
+        let _ = e.retries.pop_first()
+        e.list.change(first.1) { mut item => if item.view.status is .Retrying { item.view.status = .Waiting } }
+    }
+}
+
+pub fn Engine.next_run_due(e: Engine) -> u64 {
+    let at = std.u64.MAX
+    for r in e.runs { if r.wait_until > 0 { at = std.num.min(at, r.wait_until) } }
+    at
+}
+
+/// The run that a report is about. One that is over has none.
+priv fn Engine.run_of_flow(e: Engine, flow: u64) -> Option<u64> { e.run_with(e.flows.get_cloned(flow)?) }
+
+pub fn Engine.hear_vein(mut e: Engine, move r: VeinReport) {
+    match move r {
+        .Opened { flow, length } => {
+            let .Some(i) = e.run_of_flow(flow) else { return }
+            if e.runs[i].stream is .Some(_) { return e.piece_opened(i, flow) }
+            if !(e.runs[i].phase is .Open) { return }
+            e.runs[i].plan.clip(length)
+            e.runs[i].phase = .Fetch
+            e.go_on(i)
+        }
+        .Broken { flow, trouble } => {
+            let .Some(i) = e.run_of_flow(flow) else { return }
+            let _ = e.flows.remove(flow)
+            if e.runs[i].stream is .Some(_) { return e.piece_broken(i, flow, trouble) }
+            e.broken(i, trouble)
+        }
+        .Began { flow, lane, answer } => {
+            let .Some(i) = e.run_of_flow(flow) else { return }
+            e.show_running(i)
+            if e.runs[i].stream is .Some(_) { e.piece_began(i, flow) } else { e.began(i, lane, answer) }
+        }
+        .Moved(places) => for p in places { e.lane_moved(p) }
+        .Kept(places) => for p in places {
+            let .Some(i) = e.run_of_flow(p.flow) else { continue }
+            if e.runs[i].stream is .Some(_) { continue }
+            let more = e.runs[i].plan.kept(p.lane, p.at)
+            e.count(i, p.lane, more)
+            e.list.edit(e.runs[i].id, Dirt { save: true }) { _ => () }
+        }
+        .Trimmed { flow, lane, until } => {
+            let .Some(i) = e.run_of_flow(flow) else { return }
+            e.runs[i].plan.trimmed(lane, until)
+            e.go_on(i)
+        }
+        .Ended { flow, lane, at, end } => {
+            let .Some(i) = e.run_of_flow(flow) else { return }
+            if e.runs[i].stream is .Some(_) { return e.piece_ended(i, flow, at, move end) }
+            let more = e.runs[i].plan.ended(lane, at, end is .Full)
+            e.count(i, lane, more)
+            e.runs[i].lanes.retain { l => l.lane != lane }
+            if end is .Failed(trouble) && e.runs[i].phase is .Fetch { e.lane_failed(i, trouble) } else { e.go_on(i) }
+        }
+        .Closed { flow } => {
+            let .Some(i) = e.run_of_flow(flow) else { return }
+            let _ = e.flows.remove(flow)
+            if e.runs[i].stream is .Some(_) { return e.piece_closed(i, flow) }
+            e.runs[i].flow = 0
+            e.runs[i].plan.settle()
+            if e.runs[i].goal is .Some(.Finish) {
+                e.runs[i].goal = .None
+                e.check(i)
+            } else {
+                let goal = e.runs[i].goal
+                e.end_run(i, goal)
+            }
+        }
+    }
+}
+
+priv fn Engine.show_running(mut e: Engine, i: u64) {
+    let running = if e.list.view(e.runs[i].id) is .Some(item) { !(item.view.status is .Preparing) } else { true }
+    if running { return }
+    // What it took to get here says nothing about the speed.
+    e.runs[i].speed = Speed.at(e.now.ns)
+    e.list.change(e.runs[i].id) { mut item => item.view.status = .Running }
+}
+
+priv fn Engine.began(mut e: Engine, i: u64, lane: u64, a: Answer) {
+    e.runs[i].plan.began(lane)
+    e.runs[i].lanes.push(LaneSpeed { lane, speed: Speed.at(e.now.ns), since: e.now.ns })
+    if e.runs[i].plan.size() is .None && a.size is .Some(size) {
+        // It would not say before.
+        e.runs[i].plan.set_size(size)
+        e.list.change(e.runs[i].id) { mut item => item.view.size = .Some(size) }
+    }
+    if a.ranges { e.runs[i].proven = true }
+    e.go_on(i)
+}
+
+priv fn Engine.lane_moved(mut e: Engine, p: Place) {
+    let .Some(i) = e.run_of_flow(p.flow) else { return }
+    let more = if e.runs[i].stream is .Some(_) { e.piece_moved(i, p.flow, p.at) } else { e.runs[i].plan.moved(p.lane, p.at) }
+    e.count(i, p.lane, more)
+}
+
+/// Bytes have come.
+pub fn Engine.count(mut e: Engine, i: u64, lane: u64, bytes: u64) {
+    if bytes == 0 { return }
+    e.runs[i].speed.add(bytes)
+    e.pulse.total.add(bytes)
+    for l in mut e.runs[i].lanes { if l.lane == lane { l.speed.add(bytes) } }
+    // What starts over from the first byte after each fault has got nowhere by that.
+    if e.runs[i].stream is .None && !e.starts_over(i) { e.progress(i) }
+}
+
+/// It got further than ever before.
+pub fn Engine.progress(mut e: Engine, i: u64) {
+    e.runs[i].fails = 0
+    if e.list.view(e.runs[i].id) is .Some(item) && item.tries > 0 { e.list.edit(e.runs[i].id, Dirt {}) { mut item => item.tries = 0 } }
+}
+
+/// The server has no parts, only all of it.
+priv fn Engine.starts_over(e: Engine, i: u64) -> bool {
+    if e.list.view(e.runs[i].id) is .Some(item) { item.view.resumable == .Some(false) } else { false }
+}
+
+/// One connection has failed. As long as another one flows, that is no trouble for the download.
+priv fn Engine.lane_failed(mut e: Engine, i: u64, t: Trouble) {
+    let id = e.runs[i].id
+    let flowing = e.runs[i].plan.segments.count { s => s.flowing }
+    if e.runs[i].plan.here() == 0 && !e.starts_over(i) && t.kind is .Changed && t.answer is .Some(a) && e.sent_all_of_it(i, a) {
+        // It promised parts and has none. Then it is all of it at once.
+        e.list.change(id) { mut item => item.view.resumable = .Some(false) }
+        return e.go_on(i)
+    }
+    if e.runs[i].plan.size() is .None && t.answer is .Some(a) && a.status == 416 && a.size == .Some(e.runs[i].plan.here()) {
+        // There is nothing behind the last byte: the size was not known, and this is all of it.
+        e.runs[i].plan.set_size(e.runs[i].plan.here())
+        return e.go_on(i)
+    }
+    let (fault, verdict) = e.judge_lane(i, t)
+    match verdict {
+        .Final => {
+            if flowing == 0 || !(t.kind is .Status) { return e.fail(i, move fault) }
+            // It lets others through, so it wants fewer of us.
+            e.runs[i].most_lanes = flowing
+        }
+        .Slower { wait } => {
+            e.slow_down(i)
+            e.plan_later(i, move fault, wait)
+        }
+        .Again { wait } => e.plan_later(i, move fault, wait)
+    }
+}
+
+priv fn Engine.judge_lane(mut e: Engine, i: u64, t: Trouble) -> (Fault, Verdict) {
+    // It is the same file, but the server does not want to give a part of it just now.
+    if t.answer is .Some(a) && t.kind is .Changed && e.sent_all_of_it(i, a) {
+        return (judge(Trouble { kind: .Status, detail: "", answer: .None }, true).0, .Slower { wait: 0 })
+    }
+    judge(t, e.runs[i].plan.here() > 0)
+}
+
+/// Whether the server answered with the same file as ever, and with all of it instead of a part.
+priv fn Engine.sent_all_of_it(e: Engine, i: u64, a: Answer) -> bool {
+    let .Some(item) = e.list.view(e.runs[i].id) else { return false }
+    !a.ranges && belongs(item, a)
+}
+
+/// Half as many connections as now.
+pub fn Engine.slow_down(mut e: Engine, i: u64) {
+    e.runs[i].most_lanes = std.num.max(std.num.min(e.runs[i].most_lanes, e.connections_of(e.runs[i].id)) / 2, 1)
+}
+
+priv fn Engine.plan_later(mut e: Engine, i: u64, move fault: Fault, wait: u64) {
+    if e.starts_over(i) { e.runs[i].plan = plan_of(e.runs[i].plan.size(), []) }
+    let others = e.runs[i].plan.lanes()
+    e.lane_later(i, move fault, wait, others)
+}
+
+/// Waits a while before the next lane. Without `others` the whole download waits.
+pub fn Engine.lane_later(mut e: Engine, i: u64, move fault: Fault, wait: u64, others: u64) {
+    if others == 0 { return e.try_later(i, move fault, wait) }
+    e.runs[i].fails += 1
+    let pause = e.backoff(e.runs[i].fails)
+    e.runs[i].wait_until = e.now.ns + std.num.max(pause, wait * SECOND)
+}
+
+/// The file cannot be written any more.
+priv fn Engine.broken(mut e: Engine, i: u64, t: Trouble) {
+    e.runs[i].plan.lose()
+    e.runs[i].flow = 0
+    let goal = e.runs[i].goal
+    // Whoever wanted to end it gets that all the same.
+    if goal is .Some(g) && !(g is .Finish) { return e.end_run(i, goal) }
+    e.runs[i].goal = .None
+    // No file is open now, so the run ends at once.
+    e.runs[i].phase = .Space
+    let (fault, verdict) = judge(t, true)
+    if verdict is .Final { e.fail(i, move fault) } else { e.try_later(i, move fault, 0) }
+}

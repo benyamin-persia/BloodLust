@@ -1,0 +1,45 @@
+namespace bloodlust_core
+
+priv fn status_of(status: u16, there: bool, retry_after: u64) -> (Fault, Verdict) {
+    let a = Answer { status, url: X, size: .None, ranges: false, etag: "", modified: "", media: "", disposition: "", retry_after }
+    judge(trouble_with(.Status, .Some(a)), there)
+}
+
+test "every trouble has a title, something to do, and its own words" {
+    let titles: Set<str> = Set.new()
+    for kind in [TroubleKind.Address, .Name, .Refused, .Cut, .Silence, .Certificate, .NoTrust, .Proxy, .Changed, .Redirect, .Large, .DiskFull, .Denied, .Disk, .Unable, .Status] {
+        let (fault, verdict) = judge(Trouble { kind, detail: "what the\nsystem says", answer: .None }, false)
+        assert fault.title.len() > 0 && fault.hint.ends_with(".") && !fault.title.ends_with(".")
+        // One line, as a list shows it.
+        assert !fault.detail.contains("\n") && fault.detail.contains("system says")
+        assert titles.insert(fault.title.clone())
+        // Another try helps against what passes by itself, and against nothing else.
+        assert (verdict is .Again { .. }) == (kind is .Name || kind is .Refused || kind is .Cut || kind is .Silence || kind is .Proxy || kind is .Status)
+    }
+}
+
+test "a server that is busy says when to come back, and nobody waits for a day" {
+    assert status_of(429, false, 7).1 == .Slower { wait: 7 } && status_of(503, true, 0).1 == .Slower { wait: 0 }
+    assert status_of(429, false, 86_400).1 == .Slower { wait: 3_600 }
+    for status in [408u16, 425, 500, 502, 504, 520, 599] { assert status_of(status, false, 3).1 == .Again { wait: 3 } }
+}
+
+test "what a server refuses for good is not tried again" {
+    for status in [400u16, 401, 403, 404, 410, 416, 418, 451] { for there in [false, true] { assert status_of(status, there, 9).1 is .Final } }
+    assert status_of(401, false, 0).0.kind is .Login && status_of(416, true, 0).0.kind is .Changed
+}
+
+test "a link that has worked once is old, one that never did is wrong" {
+    for status in [403u16, 404, 410] {
+        let (old, new) = (status_of(status, true, 0).0, status_of(status, false, 0).0)
+        assert old.title == "The link no longer works" && new.title != old.title && old.detail == "HTTP $status" && new.detail == old.detail
+    }
+}
+
+test "sizes are read as a person says them" {
+    let cases: [(u64, str); 8] = [
+        (0, "0 B"), (999, "999 B"), (1_000, "1.00 KB"), (12_345, "12.3 KB"), (1_234_567_890, "1.23 GB"),
+        (999_949_999, "999.9 MB"), (4_000_000_000_000, "4.00 TB"), (5_000_000_000_000_000, "5000.0 TB"),
+    ]
+    for (bytes, words) in cases { assert size_words(bytes) == words }
+}

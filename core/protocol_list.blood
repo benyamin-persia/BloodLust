@@ -1,0 +1,310 @@
+/// The part of the protocol about downloads, and about what keeps them in order.
+namespace bloodlust_core
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum Status {
+    /// Added, and nobody asked it to start.
+    Resting
+    /// Wants to run, and there is no free place yet.
+    Waiting
+    /// The server is being asked, or the file made.
+    Preparing
+    Running
+    /// Failed for a reason that may pass. It tries again at `Download.retry_at`.
+    Retrying
+    Paused
+    /// All bytes are there and the file is put together, checked or moved.
+    Finishing
+    Finished
+    Failed
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum Kind {
+    /// One file at one address.
+    File
+    /// An HLS stream: many small files that become one.
+    Stream
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Download {
+    pub id: u64
+    pub kind: Kind
+    pub name: str
+    pub folder: str
+    pub url: str
+    /// The page the link was on, or empty.
+    pub page: str
+    pub status: Status
+    /// Why it failed or tries again.
+    pub fault: Option<Fault>
+    /// When it tries again, or 0.
+    pub retry_at: i64
+    pub size: Option<u64>
+    pub done: u64
+    /// `None` until a server said so or not.
+    pub resumable: Option<bool>
+    pub queue: Option<u64>
+    pub category: Option<u64>
+    pub connections: u32
+    pub limit: u64
+    pub user: str
+    pub headers: Vec<Header>
+    pub added: i64
+    /// 0 before.
+    pub finished: i64
+    /// Milliseconds it has run in all.
+    pub ran: u64
+    /// It is finished, and its file is not there any more.
+    pub missing: bool
+    pub checksum: Option<Checksum>
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum Algorithm {
+    Md5
+    Sha1
+    Sha256
+    Sha512
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Checksum {
+    pub algorithm: Algorithm
+    pub expected: str
+    /// Lower-case hex, or empty while it is not known.
+    pub found: str
+    /// Bytes read so far while it is worked out.
+    pub read: Option<u64>
+}
+
+/// What went wrong, in words, and what to do about it.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Fault {
+    pub kind: FaultKind
+    /// "The server wants a login".
+    pub title: str
+    /// One or two sentences: what it means, and what helps.
+    pub hint: str
+    /// "HTTP 401", or the words of the system. May be empty.
+    pub detail: str
+}
+
+/// What the window offers beside a fault depends on this.
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum FaultKind {
+    /// Trying again may help.
+    Network
+    /// A user and a password are wanted.
+    Login
+    /// The link no longer works, or not for us. A new one helps.
+    Link
+    /// The file on the server is another one now, or cannot go on. Restarting helps.
+    Changed
+    /// The disk is full, or the folder cannot be written to.
+    Disk
+    /// The certificate of the server is not trusted.
+    Trust
+    Checksum
+    /// It is something we cannot download, such as a protected stream.
+    Unsupported
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Pulse {
+    /// Of all together.
+    pub speed: u64
+    pub running: u32
+    pub waiting: u32
+    /// Of everything that runs or waits and has a size.
+    pub done: u64
+    pub size: u64
+    pub beats: Vec<Beat>
+}
+
+/// One running download.
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct Beat {
+    pub id: u64
+    pub done: u64
+    /// The size. Of a stream it is a guess that gets better.
+    pub size: Option<u64>
+    pub speed: u64
+    /// Seconds, when it can be told.
+    pub left: Option<u64>
+    /// Connections that bring bytes now.
+    pub lanes: u32
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Detail {
+    pub id: u64
+    /// Sorted, without gaps, from 0 to the size. For a stream the places are pieces, not bytes.
+    pub parts: Vec<Part>
+    /// The size, or the number of pieces.
+    pub whole: Option<u64>
+    pub average: u64
+    /// What happened to it, oldest first. At most a hundred.
+    pub log: Vec<LogLine>
+}
+
+/// From `from` to `at` is there, from `at` to `until` is not.
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct Part {
+    pub from: u64
+    pub at: u64
+    pub until: u64
+    pub state: PartState
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum PartState {
+    /// Nobody works on it.
+    Idle
+    Connecting
+    Flowing
+    Done
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct LogLine {
+    pub at: i64
+    pub text: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Draft {
+    pub via: Via
+    /// The link field.
+    pub text: str
+    pub items: Vec<DraftItem>
+    /// `None` when the categories decide.
+    pub folder: Option<str>
+    pub queue: Option<u64>
+    /// `None` when the file types decide.
+    pub category: Option<u64>
+    pub connections: u32
+    pub limit: u64
+    pub user: str
+    pub checksum: Option<Checksum>
+    pub duplicates: Duplicates
+    /// Bytes of the chosen ones, as far as they are known.
+    pub size: u64
+    /// Free bytes where they go, when all go to one place.
+    pub free: Option<u64>
+    pub chosen: u32
+    /// Why nothing can be added now, or empty.
+    pub problem: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct DraftItem {
+    pub key: u32
+    pub url: str
+    pub name: str
+    pub folder: str
+    pub kind: Kind
+    pub category: Option<u64>
+    pub chosen: bool
+    /// The server is being asked.
+    pub looking: bool
+    pub size: Option<u64>
+    pub resumable: Option<bool>
+    pub fault: Option<Fault>
+    /// The download that has this link, or this file, already.
+    pub twin: Option<u64>
+    /// A file with this name is there, and no download has it.
+    pub taken: bool
+    /// Qualities of a stream, best first. Empty for a file.
+    pub variants: Vec<str>
+    pub variant: u32
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Queue {
+    pub id: u64
+    pub name: str
+    /// How many of it run at once.
+    pub at_once: u32
+    pub running: bool
+    /// When it starts and stops by itself.
+    pub schedule: Schedule
+    /// Stop it when nothing in it waits any more.
+    pub stop_when_empty: bool
+    /// Bytes a second for all of it, or 0.
+    pub limit: u64
+    pub after: After
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Schedule {
+    pub on: bool
+    /// Monday first. The day is that of `from`.
+    pub days: Vec<bool>
+    /// Minutes after midnight, in local time.
+    pub from: u32
+    /// `None` runs until it is stopped. Before `from` it is on the next day.
+    pub until: Option<u32>
+}
+
+/// What to do with the computer when a queue, or everything, is done.
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum After {
+    Nothing
+    Quit
+    Sleep
+    ShutDown
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Category {
+    pub id: u64
+    pub name: str
+    /// The name of a sign that the window knows.
+    pub sign: str
+    /// Where its files go. Empty for the download folder, and a relative one is inside of it, so
+    /// that it follows when the download folder changes.
+    pub folder: str
+    /// Lower case, without a dot.
+    pub extensions: Vec<str>
+    /// Hosts or addresses, `*` for anything. Empty for all.
+    pub sites: Vec<str>
+}
+
+/// What is different at some servers.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Site {
+    pub id: u64
+    /// `example.org` with all below it, or a pattern with `*`.
+    pub host: str
+    /// For one download, 0 for the number in the settings.
+    pub connections: u32
+    /// 0 for none.
+    pub limit: u64
+    pub user_agent: str
+    pub user: str
+    /// The window never gets it back: it is empty here, and `has_password` says that there is one.
+    pub password: str
+    pub has_password: bool
+}

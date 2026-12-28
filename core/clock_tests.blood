@@ -1,0 +1,67 @@
+namespace bloodlust_core
+
+/// A world with one download that finishes, and something to do afterwards.
+priv fn with_after(seed: u64) -> World {
+    let w = World.with(seed, Served { size: 900_000 })
+    let s = w.window.settings[0].clone()
+    s.downloads.after = .ShutDown
+    w.send(.SetSettings { value: s })
+    w.send(.Offer { value: one_link(X) })
+    w
+}
+
+test "the computer is left when the time has come, and only once" {
+    let w = with_after(2)
+    w.until("a countdown") { w => w.window.countdown is .Some(_) }
+    assert w.window.countdown is .Some(c) && c.reason == "Everything is downloaded." && c.after is .ShutDown
+    assert w.left.is_empty()
+    w.rest()
+    assert w.left == [After.ShutDown] && w.window.countdown is .None
+    // It was meant for this time only.
+    assert w.window.settings[0].downloads.after is .Nothing
+}
+
+test "a person may stay, or go at once" {
+    let w = with_after(2)
+    // Without a countdown both mean nothing.
+    w.send(.AfterNow)
+    w.send(.CancelAfter)
+    assert w.left.is_empty()
+    w.until("a countdown") { w => w.window.countdown is .Some(_) }
+    w.send(.CancelAfter)
+    w.rest()
+    assert w.left.is_empty() && w.window.countdown is .None
+
+    let other = with_after(4)
+    other.until("a countdown") { w => w.window.countdown is .Some(_) }
+    let at = other.now.ms
+    other.send(.AfterNow)
+    assert other.window.countdown is .None
+    while other.left.is_empty() && other.step() {}
+    assert other.left == [After.ShutDown] && other.window.countdown is .None && other.now.ms - at < 5_000
+    other.send(.AfterNow)
+    other.rest()
+    assert other.left.len() == 1
+}
+
+test "whoever sets the clock takes nobody the time to say no" {
+    for jump in [-3_600_000i64, 3_600_000] {
+        let w = with_after(2)
+        w.until("a countdown") { w => w.window.countdown is .Some(_) }
+        let ns = w.now.ns
+        w.clock_says(w.now.ms + jump)
+        w.pass(30 * SECOND)
+        // The window counts to the time that is said here.
+        assert w.left.is_empty() && w.window.countdown is .Some(c) && c.at - w.now.ms > 25_000 && c.at - w.now.ms <= 35_000
+        while w.left.is_empty() && w.step() {}
+        assert w.left == [After.ShutDown] && w.now.ns - ns >= 55 * SECOND && w.now.ns - ns < 70 * SECOND
+    }
+}
+
+test "with one that is not finished, nobody says that everything is" {
+    let w = with_after(2)
+    w.web.insert("https://a.org/none.bin", Served { size: 5, refuses: 404 })
+    w.send(.Offer { value: one_link("https://a.org/none.bin") })
+    w.until("a countdown") { w => w.window.countdown is .Some(_) }
+    assert w.window.countdown is .Some(c) && c.reason == "Nothing is running any more."
+}

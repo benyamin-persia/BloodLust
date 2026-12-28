@@ -1,0 +1,135 @@
+/// What moves: speeds, places and the picture of the download that somebody looks at.
+namespace bloodlust_core
+
+/// Five times a second.
+priv const BEAT: u64 = 200_000_000
+/// Lines that a download keeps about what happened to it, and downloads that keep some.
+priv const MOST_LINES: u64 = 100
+priv const MOST_LOGS: u64 = 500
+
+pub struct PulseState {
+    pub due: u64 = 0
+    /// Something has ended, so there is one more to say.
+    pub dirty: bool = false
+    /// All downloads together.
+    pub total: Speed
+    pub last: Option<Pulse> = .None
+    pub watched: Option<u64> = .None
+    pub detail: Option<Detail> = .None
+}
+
+/// The next time to speak, if there is anything to say.
+pub fn Engine.next_beat(e: Engine) -> u64 { if e.runs.len() > 0 || e.pulse.dirty { e.pulse.due } else { std.u64.MAX } }
+
+pub fn Engine.beat(mut e: Engine) {
+    if e.now.ns < e.next_beat() { return }
+    e.pulse.due = e.now.ns + BEAT
+    e.pulse.dirty = false
+    let (done, size) = (e.list.tally.done, e.list.tally.size)
+    let beats: Vec<Beat> = []
+    for i in 0..e.runs.len() {
+        // One that is being closed has nothing more to tell.
+        if e.runs[i].goal is .Some(g) && !(g is .Finish) { continue }
+        // A lane that is free may help one that has become slow.
+        e.go_on(i)
+        let b = e.beat_of(i)
+        if b.size is .Some(all) {
+            done += std.num.min(b.done, all)
+            size += all
+        }
+        if e.runs[i].last_beat is .Some(old) && old == b { continue }
+        e.runs[i].last_beat = .Some(b)
+        beats.push(b)
+        // Whatever tells of it next has to say the same.
+        e.freshen(b.id)
+    }
+    let speed = if e.runs.is_empty() { 0.0 } else { e.pulse.total.read(e.now.ns) }
+    let p = Pulse { speed: speed.to_u64(), running: e.runs.len().to_u32(), waiting: e.list.tally.count.to_u32(), done, size, beats }
+    if !(e.pulse.last is .Some(old) && old == p) { e.say(.Pulse(p.clone())) }
+    e.pulse.last = .Some(p)
+    e.show_detail()
+}
+
+priv fn Engine.beat_of(mut e: Engine, i: u64) -> Beat {
+    let speed = e.runs[i].speed.read(e.now.ns)
+    let r: view Run = e.runs[i]
+    let (done, size, lanes) = if r.stream is .Some(s) {
+        (s.here(), s.guess(), s.lanes())
+    } else {
+        (r.plan.here(), r.plan.size(), r.plan.segments.count { s => s.flowing })
+    }
+    // Below one byte a second nobody can tell when it ends.
+    let left: Option<u64> = if size is .Some(all) && speed >= 1.0 { .Some((all.saturating_sub(done).to_f64() / speed).to_u64()) } else { .None }
+    Beat { id: r.id, done, size, speed: speed.to_u64(), left, lanes: lanes.to_u32() }
+}
+
+/// Writes what a run knows into its download.
+pub fn Engine.freshen(mut e: Engine, id: u64) {
+    let .Some(i) = e.run_of(id) else { return }
+    let here = if e.runs[i].stream is .Some(s) { s.here() } else { e.runs[i].plan.here() }
+    if e.list.view(id) is .Some(item) && (item.view.status is .Finished || (e.runs[i].goal is .Some(g) && (g is .Erase || g is .Trash))) { return }
+    let safe = e.runs[i].safe()
+    e.list.edit(id, Dirt {}) { mut item =>
+        item.view.done = here
+        item.holds(safe)
+    }
+}
+
+pub fn Engine.watch(mut e: Engine, id: Option<u64>) {
+    e.pulse.watched = id
+    e.pulse.detail = .None
+    e.show_detail()
+}
+
+/// Tells of the watched download, when there is something new.
+priv fn Engine.show_detail(mut e: Engine) {
+    let .Some(id) = e.pulse.watched else { return }
+    let .Some(item) = e.list.view(id) else { return }
+    let detail = if e.run_of(id) is .Some(i) { e.running_detail(i) } else { resting_detail(item) }
+    if e.logs.get_view(id) is .Some(log) { detail.log = log.to_owned() }
+    if e.pulse.detail is .Some(old) && old == detail { return }
+    e.pulse.detail = .Some(detail.clone())
+    e.say(.Detail(detail))
+}
+
+priv fn Engine.running_detail(e: Engine, i: u64) -> Detail {
+    let r: view Run = e.runs[i]
+    let passed = std.num.max(e.now.ns - r.since, SECOND / 10).to_f64() / SECOND.to_f64()
+    let here = if r.stream is .Some(s) { s.here() } else { r.plan.here() }
+    let average = (here.saturating_sub(r.here_before).to_f64() / passed).to_u64()
+    if r.stream is .Some(s) { return Detail { id: r.id, parts: s.parts(), whole: s.whole(), average, log: [] } }
+    let parts = [part_of(s) for s in r.plan.segments]
+    Detail { id: r.id, parts, whole: r.plan.size(), average, log: [] }
+}
+
+priv fn part_of(s: Segment) -> Part {
+    let state: PartState = if s.at == s.until { .Done } else if s.flowing { .Flowing } else if s.lane != 0 { .Connecting } else { .Idle }
+    // The end of a file without a size is where it is now.
+    Part { from: s.from, at: s.at, until: if s.until == NO_END { s.at } else { s.until }, state }
+}
+
+priv fn resting_detail(item: Item) -> Detail {
+    let v: view Download = item.view
+    let average = if v.ran > 0 { (v.done.to_f64() * 1000.0 / v.ran.to_f64()).to_u64() } else { 0 }
+    let stream: Option<Joined> = if v.status is .Finished { .None } else { item.stream.clone() }
+    let parts: Vec<Part> = if v.status is .Finished {
+        [Part { from: 0, at: v.done, until: v.done, state: .Done }]
+    } else if stream is .Some(j) {
+        pieces_as_parts(j)
+    } else {
+        [part_of(s) for s in plan_of(v.size, item.spans).segments]
+    }
+    Detail { id: v.id, parts, whole: if stream is .Some(j) { .Some(j.whole) } else { v.size }, average, log: [] }
+}
+
+/// Writes down what happened to a download, for whoever wants to know.
+pub fn Engine.note(mut e: Engine, id: u64, text: str) {
+    if !e.logs.contains(id) && e.logs.len() >= MOST_LOGS { let _ = e.logs.remove(e.logs.keys_view()[0]) }
+    let line = LogLine { at: e.now.ms, text: text.clone() }
+    let at = e.logs.ensure(id, [])
+    e.logs.with_value_mut(at) { mut log =>
+        if log.len() == MOST_LINES { let _ = log.try_remove(0) }
+        log.push(line.clone())
+    }
+    if e.pulse.watched == .Some(id) { e.pulse.dirty = true }
+}

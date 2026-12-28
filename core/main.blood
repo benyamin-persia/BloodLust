@@ -1,0 +1,174 @@
+/// The program: threads, and what goes in and out. The window talks on standard input and listens on
+/// standard output, one line of JSON for each message.
+namespace bloodlust_core
+
+/// The longest line of input. A list of the pieces of a stream is the largest thing that comes, with
+/// everything escaped.
+priv const INPUT_LIMIT: u64 = 134_217_728
+/// Reports wait here when the state loop is behind.
+priv const INPUTS: u64 = 256
+/// The local time changes for summer, and with the place.
+priv const ASK_FOR_ZONE: u64 = 60_000_000_000
+/// How long the lanes get to end their last job.
+priv const LEAVE_NS: u64 = 1_500_000_000
+
+priv fn now() -> Now needs { std.sys.Clock } { Now { ns: std.sys.Clock.now(), ms: std.sys.Clock.wall().ns / 1_000_000 } }
+
+priv fn read_input(to: std.sync.Sink<Input>) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let lines = Lines {}
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf) ?? 0
+        if n == 0 { break }
+        lines.feed(buf.view_of(), INPUT_LIMIT) { line =>
+            let text = line.to_str() ?? ""
+            let read = read_msg(text)
+            match move read {
+                .Some(m) => { let _ = to.send(.Msg(move m)) }
+                // Not what it said: there may be a password in it.
+                .None => if line.len() > 0 { std.sys.Stdio.eprintln("skipped a message of ${line.len()} bytes that is not in the protocol") }
+            }
+        }
+    }
+    let _ = to.send(.End)
+}
+
+/// Ctrl+C reaches the core before it reaches the window.
+priv fn watch_signals(opened: Result<std.sys.SignalWatcher, std.sys.IoError>, to: std.sync.Sink<Input>) needs { std.sys.Signals } {
+    let .Ok(w) = opened else { return }
+    // Without a watcher the window still says when it is time to go: its pipe ends.
+    std.sys.Signals.wait(w, .None) catch { std.sys.IoError { .. } => return }
+    let _ = to.send(.End)
+}
+
+/// Where the jobs wait. One thread works on each, so that a large file never keeps a small line
+/// from the disk.
+priv struct Lanes {
+    book: std.sync.Channel<Job>
+    folder: std.sync.Channel<Job>
+    haul: std.sync.Channel<Job>
+    digest: std.sync.Channel<Job>
+}
+
+priv const LANE_COUNT: u64 = 4
+
+priv fn Lanes.of(l: Lanes, job: Job) -> view std.sync.Channel<Job> from { l } {
+    match job {
+        .Append { .. } | .Save { .. } => l.book
+        .Claim { .. } | .Place { .. } | .Look { .. } | .Drop { .. } | .DropPieces { .. } => l.folder
+        .Move { .. } | .Join { .. } => l.haul
+        .Digest { .. } => l.digest
+    }
+}
+
+/// Does what the engine wants. False when the window cannot be reached any more.
+priv fn act(move effects: Vec<Effect>, lanes: Lanes, stops: Stops, mut line: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    line.clear()
+    for e in move effects {
+        match move e {
+            .Say(event) => write_event(event, mut line)
+            .Stop { work } => stops.set(work)
+            .Run(job) => { let _ = lanes.of(job).send(move job) }
+        }
+    }
+    if line.len() == 0 { return true }
+    (try std.sys.Stdio.write_out(line.view_of())).is_ok()
+}
+
+priv fn serve(inputs: std.sync.Channel<Input>, lanes: Lanes, stops: Stops)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let e = Engine.new()
+    let line = std.bytes.Bytes.new()
+    let heard = true
+    let ask_at: u64 = 0
+    loop {
+        let input: Option<Input> = match e.due() {
+            .None => .Some(inputs.recv() catch { std.sync.ChannelClosed { .. } => break })
+            .Some(at) => (inputs.recv_timeout(at.saturating_sub(std.sys.Clock.now()))).ok()
+        }
+        if std.sys.Clock.now() >= ask_at {
+            ask_at = std.sys.Clock.now() + ASK_FOR_ZONE
+            // What the window has said counts until the system knows better.
+            if (try std.sys.Clock.zone_offset(std.sys.Clock.wall())) is .Ok(seconds) { e.local_time((seconds / 60).to_i32()) }
+        }
+        let effects = match move input {
+            .Some(.Msg(.Hello { value })) => if e.ready { [] } else { e.start(load(value, now().ms), now()) }
+            .Some(other) => e.handle(move other, now())
+            .None => e.tick(now())
+        }
+        // A window that is gone has no answers any more either.
+        if !act(move effects, lanes, stops, mut line) && heard {
+            heard = false
+            let _ = act(e.handle(.End, now()), lanes, stops, mut line)
+        }
+        if e.may_go() { break }
+    }
+    leave(mut e, inputs, lanes, stops)
+}
+
+/// Writes what is not written yet, and waits a moment until every lane has ended.
+priv fn leave(mut e: Engine, inputs: std.sync.Channel<Input>, lanes: Lanes, stops: Stops) needs { std.sys.Clock, std.sys.Process } {
+    let jobs = e.last_jobs()
+    for job in move jobs { let _ = lanes.of(job).send(move job) }
+    lanes.book.close()
+    lanes.folder.close()
+    lanes.haul.close()
+    lanes.digest.close()
+    let until = std.sys.Clock.now() + LEAVE_NS
+    let open = LANE_COUNT
+    while open > 0 {
+        let left = until.saturating_sub(std.sys.Clock.now())
+        if left == 0 { break }
+        match inputs.recv_timeout(left) {
+            .Ok(.LaneClosed) => open -= 1
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
+    // The reader sits in a read that may never return, so nobody waits for the other threads.
+    std.sys.Process.exit(0)
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A window that is gone is seen when writing fails, not by being killed.
+        std.sys.Process.ignore_sigpipe()
+        // Before the first thread, so that every one of them leaves the signals to the watcher.
+        let signals = try std.sys.Signals.open([.Int, .Term, .Hup])
+        let inputs = std.sync.Channel.new<Input>(INPUTS)
+        let sink = inputs.sink()
+        let lanes = Lanes {
+            book: std.sync.Channel.new<Job>(0)
+            folder: std.sync.Channel.new<Job>(0)
+            haul: std.sync.Channel.new<Job>(0)
+            digest: std.sync.Channel.new<Job>(0)
+        }
+        let stops = Stops {}
+        scope {
+            let reader = fork { read_input(sink) }
+            let book = fork { work_lane(lanes.book, sink, stops) }
+            let folder = fork { work_lane(lanes.folder, sink, stops) }
+            let haul = fork { work_lane(lanes.haul, sink, stops) }
+            let digest = fork { work_lane(lanes.digest, sink, stops) }
+            let state = fork { serve(inputs, lanes, stops) }
+            // A watcher stays on the thread that opened it, so this thread does nothing else.
+            watch_signals(signals, sink)
+            state.join_ok()
+            reader.join_ok()
+            book.join_ok()
+            folder.join_ok()
+            haul.join_ok()
+            digest.join_ok()
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move inputs)
+        let Lanes { book, folder, haul, digest } = move lanes
+        std.sync.Channel.release(move book)
+        std.sync.Channel.release(move folder)
+        std.sync.Channel.release(move haul)
+        std.sync.Channel.release(move digest)
+        // The process has ended in `leave` before this. It hands back what is held, and nothing can be lost.
+        if move signals is .Ok(w) { std.sys.Signals.close(move w) catch { std.sys.IoError { .. } => return } }
+    }
+}

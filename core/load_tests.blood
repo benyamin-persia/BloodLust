@@ -1,0 +1,70 @@
+namespace bloodlust_core
+
+/// Loads what `files` says is in the data folder, and what is in it afterwards.
+priv fn load_with(files: [(str, str)]) -> (Loaded, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("bloodlust")?
+    defer t.close_quiet()
+    for (name, data) in files { std.sys.write_text(path_in(t.path(), name), data)? }
+    let hello = Hello { app_version: "1.0.0", data_dir: t.path().clone(), download_dir: "/in", os: "linux", utc_offset: 0 }
+    let loaded = load(hello, 77)
+    let names: Vec<str> = []
+    for name in ["ledger.log", "realm.json", "settings.json"] { for end in ["", ".damaged-77"] { if size_of(path_in(t.path(), "$name$end")) is .Some(_) { names.push("$name$end") } } }
+    (move loaded, names)
+}
+
+priv fn lines_of(ids: [u64]) -> str {
+    let out = std.bytes.Bytes.new()
+    for id in ids { put_line(test_item(id), mut out) }
+    (out.view_of().to_str() ?? "").clone()
+}
+
+test "the first start of all has everything that it needs, and says nothing" {
+    provide { std.sys.Host } {
+        let (l, names) = load_with([])?
+        assert l.notices.is_empty() && l.items.is_empty() && l.last_id == 0 && names.is_empty()
+        assert l.settings == default_settings("/in") && l.realm == default_realm()
+        // The browser needs a key that nobody can guess.
+        let (other, _) = load_with([])?
+        assert l.key.len() == 32 && other.key != l.key
+    }
+}
+
+test "what cannot be read is put aside, and costs nothing else" {
+    provide { std.sys.Host } {
+        for bad in ["", "{", "null", "[1,2]", "\0\0\0"] {
+            let (l, names) = load_with([("settings.json", bad.clone()), ("realm.json", bad.clone()), ("ledger.log", lines_of([1, 2]))])?
+            assert l.items.len() == 2 && l.last_id == 2 && l.realm == default_realm() && l.settings == default_settings("/in")
+            assert names == ["ledger.log", "realm.json.damaged-77", "settings.json.damaged-77"]
+            assert l.notices.len() == 2 && l.notices.all({ n => n.tone is .Bad && n.hint.contains("damaged-77") })
+        }
+    }
+}
+
+test "a list that was cut off anywhere keeps every whole line, and nobody has to hear of it" {
+    provide { std.sys.Host } {
+        let (one, all) = (lines_of([1]).len(), lines_of([1, 2]))
+        for end in [0u64, 1, one - 1, one, one + 1, all.len() - 1, all.len()] {
+            let (l, names) = load_with([("ledger.log", all[0..end].clone())])?
+            let whole: u64 = if end < one { 0 } else if end < all.len() { 1 } else { 2 }
+            assert l.items.len() == whole && l.notices.is_empty() && names == ["ledger.log"]
+        }
+    }
+}
+
+test "a damaged line in the middle costs that change, and a copy of the file is kept" {
+    provide { std.sys.Host } {
+        let (l, names) = load_with([("ledger.log", "${lines_of([1, 2])}{\"a\":{\"id\":\n\0\0\0\n${lines_of([3])}")])?
+        assert [i.view.id for i in l.items] == [1, 2, 3]
+        assert l.notices.len() == 1 && names == ["ledger.log", "ledger.log.damaged-77"]
+    }
+}
+
+test "files of a newer version can be read, whatever else is in them" {
+    provide { std.sys.Host } {
+        let newer = lines_of([1]).replace("\"id\":1,", "\"id\":1,\"glow\":{\"deep\":[1,2]},")
+        assert newer.contains("glow")
+        let (l, _) = load_with([("ledger.log", newer), ("settings.json", "{\"moon\":true,\"downloads\":{\"atOnce\":7,\"later\":[]}}")])?
+        assert l.items.len() == 1 && l.items[0].view.name == "file 1.zip" && l.notices.is_empty()
+        assert l.settings.downloads.at_once == 7
+    }
+}

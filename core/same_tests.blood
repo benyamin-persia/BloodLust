@@ -1,0 +1,123 @@
+/// Every pair of a part and an answer.
+namespace bloodlust_core
+
+/// What a server says about its file.
+struct Says {
+    sign: str
+    size: Option<u64>
+}
+
+/// What the server of the part and the one that is asked now may say. The part is from `9 000 000`
+/// bytes of the file "one".
+fn all_says() -> Vec<Says> {
+    let out: Vec<Says> = []
+    for sign in ["", "\"one\"", "W/\"one\"", "\"other\"", "Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT"] {
+        for size in [Option<u64>.None, .Some(9_000_000), .Some(8_000_000)] { out.push(Says { sign: sign.clone(), size }) }
+    }
+    out
+}
+
+fn served(s: Says, what: str, ranges: bool) -> Served {
+    Served {
+        size: s.size ?? 9_000_000, what: what.clone(), tells_size: s.size is .Some(_), ranges, tells_tag: s.sign.ends_with("\""),
+        tag: if s.sign.ends_with("\"") { s.sign.clone() } else { "" }, modified: if s.sign.ends_with("GMT") { s.sign.clone() } else { "" },
+    }
+}
+
+/// The table in `same.blood`, said in another way: by what is seen from outside.
+fn should_go_on(old: Says, new: Says, moved: bool) -> bool {
+    // A weak tag promises nothing, so none is kept of it. It may repeat a strong one.
+    let both_tags = old.sign.starts_with("\"") && new.sign.ends_with("\"")
+    let both_dates = old.sign.ends_with("GMT") && new.sign.ends_with("GMT")
+    let comparable = both_tags || both_dates
+    if comparable && !new.sign.ends_with(old.sign) { return false }
+    if old.size is .Some(a) && new.size is .Some(b) && a != b { return false }
+    !moved || comparable || (old.size is .Some(_) && new.size is .Some(_))
+}
+
+test "a part goes on when nothing speaks against it, and at another address only when something speaks for it" {
+    let (ends, parts, luck) = ([0u64, 0u64], 0u64, 0u64)
+    for old in all_says() {
+        // The part itself is from the file "one".
+        if old.sign.contains("other") || old.sign.starts_with("Mon") || old.size == .Some(8_000_000) { continue }
+        for new in all_says() { for moved in [false, true] { for ranges in [true, false] { for crashes in [false, true] {
+            luck += 1
+            let w = World.with(luck, served(old, "one", true))
+            w.gulp = 400_000
+            w.send(.Offer { value: one_link(X) })
+            w.until_here(1, 1_000_000)
+            w.send(.Pause { ids: [1] })
+            w.rest()
+            if w.shown(1).done == 9_000_000 { continue }
+            parts += 1
+            let goes_on = should_go_on(old, new, moved) && w.shown(1).done <= (new.size ?? 9_000_000)
+            // Where it may go on, it is the same file, or nobody could tell. Else it is another one.
+            let next = served(new, if goes_on { "one" } else { "other" }, ranges)
+            w.web.insert(if moved { Y.clone() } else { X.clone() }, move next)
+            if moved { w.send(.EditDownload { id: 1, change: .Url(Y.clone()) }) }
+            w.rest()
+            // The facts of the first look are old by now, or gone.
+            if crashes { w.crash() } else { w.pass(3_600 * SECOND) }
+            w.send(.Resume { ids: [1] })
+            w.rest()
+            assert w.wrong == ""
+            let d = w.shown(1)
+            // An answer without parts cannot go on with one.
+            let is_right = d.status is .Finished == (goes_on && ranges)
+            if !is_right { w.blame("part ${old.sign} ${old.size}, answer ${new.sign} ${new.size}, moved $moved, ranges $ranges, crash $crashes: ${d.status} ${d.fault}") }
+            assert w.wrong == ""
+            if d.status is .Finished {
+                w.check_files()
+                assert w.wrong == ""
+                ends[1] += 1
+            } else {
+                assert d.fault is .Some(f) && f.kind is .Changed && d.done >= 1_000_000
+                // What does not count leaves no trace.
+                assert d.size == old.size
+                ends[0] += 1
+            }
+        } } } }
+    }
+    assert parts > 600 && ends[0] > 100 && ends[1] > 100
+}
+
+test "without a byte of it, any file at the new address will do" {
+    let (luck, cases) = (0u64, 0u64)
+    for old in all_says() { for new in all_says() { for ranges in [true, false] { for empty in [false, true] {
+        luck += 1
+        let w = World.with(luck, if empty { Served { size: 0 } } else { served(old, "one", true) })
+        w.web.insert(Y.clone(), served(new, "other", ranges))
+        w.send(.Offer { value: one_link(X) })
+        w.until("the first answer") { w => w.shown(1).resumable is .Some(_) }
+        if w.shown(1).status is .Finishing || w.shown(1).status is .Finished { continue }
+        w.send(.Pause { ids: [1] })
+        w.rest()
+        if w.shown(1).done > 0 { continue }
+        cases += 1
+        w.send(.EditDownload { id: 1, change: .Url(Y.clone()) })
+        w.send(.Resume { ids: [1] })
+        w.end_well()
+        assert w.wrong == ""
+        assert w.shown(1).status is .Finished && w.shown(1).size == .Some(new.size ?? 9_000_000)
+    } } } }
+    assert cases > 600
+}
+
+test "once an answer has counted, the new address is the one of the part" {
+    let w = World.with(5, served(Says { sign: "", size: .Some(9_000_000) }, "one", true))
+    w.gulp = 400_000
+    w.web.insert(Y.clone(), served(Says { sign: "", size: .Some(9_000_000) }, "one", true))
+    w.send(.Offer { value: one_link(X) })
+    w.until_here(1, 1_000_000)
+    w.send(.EditDownload { id: 1, change: .Url(Y.clone()) })
+    w.until_here(1, 4_000_000)
+    w.send(.Pause { ids: [1] })
+    w.rest()
+    assert w.shown(1).done < 9_000_000
+    // The server does not say the size any more. That is nothing against it.
+    w.web.insert(Y.clone(), served(Says { sign: "", size: .None }, "one", true))
+    w.crash()
+    w.end_well()
+    assert w.wrong == ""
+    assert w.shown(1).status is .Finished
+}

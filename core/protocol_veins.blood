@@ -1,0 +1,236 @@
+/// The part of the protocol about work for others: what the window does for the core, and the veins.
+namespace bloodlust_core
+
+/// What the core cannot do and the window can. None of these is about a running download.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum HostCall {
+    /// Ask a server about a file, without fetching it. Answered with `Answer`.
+    Look { request: Request }
+    /// Fetch a small text, `limit` bytes at most. Answered with `Text`.
+    Text { request: Request, limit: u64 }
+    /// The same for bytes that are no text, such as the key of a stream. Answered with
+    /// `Bytes`. The host answers with `TroubleKind.Large` when there are more than
+    /// `limit`.
+    Bytes { request: Request, limit: u64 }
+    /// Free bytes of the disk that has this folder. Answered with `Space`.
+    Space { folder: str }
+    /// Put a file into the system's trash, if it is one of this length. Anything else in its place is
+    /// left alone and answered with `Changed`.
+    Trash { path: str, length: u64 }
+    /// Give a file this date.
+    Date { path: str, at: i64 }
+    /// Keep a secret in the system's keyring, or forget it when it is empty.
+    Keep { name: str, secret: str }
+    /// Answered with `Secret`.
+    Recall { name: str }
+    /// Do it now. `After.Quit` closes the window.
+    Leave { after: After }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum HostReply {
+    Done
+    Answer {
+        @std.Json(flatten: true)
+        value: Answer
+    }
+    Text { answer: Answer, body: str }
+    /// The bytes in lower-case hex.
+    Bytes { answer: Answer, hex: str }
+    Space { free: u64 }
+    /// Empty when there is none.
+    Secret { secret: str }
+    Failed {
+        @std.Json(flatten: true)
+        value: Trouble
+    }
+}
+
+/// Everything a request needs. The core has put the rules for the site and the login in.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Request {
+    pub url: str
+    pub headers: Vec<Header>
+    pub user_agent: str
+    pub referrer: str
+    pub user: str
+    pub password: str
+    /// The file has to be this one still: a strong `ETag`, or the date of `Last-Modified`. Sent as
+    /// `If-Range`.
+    pub same_as: str
+}
+
+/// What a server said about a file, after all redirects.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Answer {
+    pub status: u16
+    /// Where the redirects led.
+    pub url: str
+    /// Of the whole file.
+    pub size: Option<u64>
+    /// The server answered a question for a part with that part.
+    pub ranges: bool
+    pub etag: str
+    /// As the server wrote it.
+    pub modified: str
+    /// `Content-Type` and `Content-Disposition` as they came. Bytes that are not UTF-8 are read as
+    /// Latin-1.
+    pub media: str
+    pub disposition: str
+    /// Seconds from `Retry-After`, or 0.
+    pub retry_after: u64
+}
+
+/// Why something could not be done. The core has the words for it.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Trouble {
+    pub kind: TroubleKind
+    /// The words of the system or the library, for whoever wants to know.
+    pub detail: str
+    /// The answer that was not what was wanted, for `TroubleKind.Status` and
+    /// `TroubleKind.Changed`.
+    pub answer: Option<Answer>
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub enum TroubleKind {
+    /// The address is none that can be asked.
+    Address
+    /// Nobody knows the name of the host.
+    Name
+    Refused
+    /// The connection was cut, or never came to be.
+    Cut
+    Silence
+    Certificate
+    /// This system has no list of certificates that it trusts.
+    NoTrust
+    Proxy
+    /// Another status than one that brings the file.
+    Status
+    /// Not the file any more that `Request.same_as` means, or not the size that was said.
+    Changed
+    /// Too many redirects, or one that leads from HTTPS to HTTP with a login.
+    Redirect
+    /// What came was larger than allowed.
+    Large
+    DiskFull
+    /// The system does not let us write there.
+    Denied
+    /// Any other trouble with the disk.
+    Disk
+    /// This system has no way to do it.
+    Unable
+}
+
+/// Work for the veins: connections that carry bytes from a server into an open file.
+///
+/// A `flow` is one open file and its connections, a `lane` is one connection of it. The core counts
+/// both up and never uses a number twice. A file has one flow; a stream has one for each piece.
+///
+/// A `group` has a speed limit that all its flows share. A flow can be in several, for its download,
+/// its queue and its site, and every flow is in group 0.
+///
+/// An order for a flow or a lane that has ended changes nothing and has no answer: its last word is
+/// on the way already.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum VeinOrder {
+    /// Open the file, or make it, with the folders above it. Answered with `Opened`.
+    /// What the file has is kept.
+    Open { flow: u64, path: str, size: Option<u64>, allocate: Allocate, groups: Vec<u64> }
+    /// Fetch the bytes from `from` to `until`, or to the end, of what the server has, and write them
+    /// into the open file from `to` on. All places in reports are places at the server.
+    Draw {
+        flow: u64
+        lane: u64
+        request: Request
+        from: u64
+        until: Option<u64>
+        to: u64
+        /// The size that the file has to have, when it is known.
+        size: Option<u64>
+        /// Ask for the whole answer without a range. For servers that know none, with `from` 0.
+        whole: bool
+        cipher: Option<Cipher>
+    }
+    /// This lane shall end earlier, at `until`, and is no lane with a cipher. Answered with
+    /// `Trimmed`.
+    Trim { flow: u64, lane: u64, until: u64 }
+    /// End this lane. Answered with `Ended`.
+    Halt { flow: u64, lane: u64 }
+    /// End all lanes, bring everything to the disk and close the file. With `length`, cut it to that
+    /// first. Answered with `Closed`, after the last word about each lane.
+    Close { flow: u64, length: Option<u64> }
+    /// Bytes a second that a group may take from now on, or 0 for as fast as it goes.
+    Limit { group: u64, rate: u64 }
+    /// How the network is to be used from now on. Sent once at the start and when it changed.
+    Network {
+        @std.Json(flatten: true)
+        value: Network
+    }
+}
+
+/// How one piece of a stream is encrypted: AES-128 in CBC mode with PKCS#7 padding.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Cipher {
+    /// 32 hex digits each.
+    pub key: str
+    pub iv: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum VeinReport {
+    /// `length` is what the file had before.
+    Opened { flow: u64, length: u64 }
+    /// The file could not be opened, or cannot be written any more. All lanes have ended, each with
+    /// its `Ended` before this. The flow is closed.
+    Broken { flow: u64, trouble: Trouble }
+    /// The server answered, and bytes come.
+    Began { flow: u64, lane: u64, answer: Answer }
+    /// Where the lanes are: every byte from the start of a lane to this place is written. Ten times
+    /// a second at most, for all flows together, and only for lanes that moved.
+    Moved(Vec<Place>)
+    /// The same, for bytes that would survive a power cut. Every five seconds while bytes come. A
+    /// lane that ended since the last time is named once more, with the place where it ended. A place
+    /// in it covers everything that was written to this file before.
+    /// `Closed` says it for all of them.
+    Kept(Vec<Place>)
+    /// The lane ends at `until` now. That is what was asked for, or the place it had claimed
+    /// already, when that is further.
+    Trimmed { flow: u64, lane: u64, until: u64 }
+    /// The last word about a lane, but for one `Kept`. `at` is as in `Moved`, or, with a cipher, the number
+    /// of bytes that were written.
+    Ended { flow: u64, lane: u64, at: u64, end: End }
+    /// Everything that was written is on the disk.
+    Closed { flow: u64 }
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct Place {
+    pub flow: u64
+    pub lane: u64
+    pub at: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum End {
+    /// It reached its end.
+    Full
+    /// It was told to stop.
+    Halted
+    Failed {
+        @std.Json(flatten: true)
+        value: Trouble
+    }
+}

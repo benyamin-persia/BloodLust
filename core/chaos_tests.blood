@@ -1,0 +1,218 @@
+/// Everything at once, in any order, with faults and power cuts, and a person who cannot decide.
+namespace bloodlust_core
+
+/// Some files with every kind of server, and a stream.
+priv fn fill_web(mut w: World) {
+    let sizes: [u64; 7] = [0, 1, 300_000, 1_000_000, 2_500_000, 6_000_000, 9_999_999]
+    for i in 0..9u64 {
+        let ranges = w.pick(4) != 0
+        w.web.insert(file_url(i), Served { size: sizes[w.pick(7)], ranges, tells_size: w.pick(4) != 0 })
+    }
+    // The same file at another address.
+    w.web.insert("https://a.org/6.bin", Served { size: 6_000_000, what: "twin" })
+    w.web.insert("https://b.org/7.bin", Served { size: 6_000_000, what: "twin" })
+    let pieces = 1 + w.pick(9)
+    let list = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n"
+    for i in 0..pieces {
+        w.web.insert(piece_url(i), Served { size: 1 + w.pick(400_000) })
+        if i == 2 { list.push("#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n") }
+        list.push("#EXTINF:4,\n${piece_url(i)}\n")
+    }
+    w.web.insert("https://a.org/key", Served { size: 16 })
+    w.web.insert("https://a.org/list.m3u8", Served { size: 0, media: "application/x-mpegurl", body: "$list#EXT-X-ENDLIST\n" })
+    w.web.insert("https://a.org/9.m3u8", Served {
+        size: 0, media: "application/x-mpegurl", body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9\nnone.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=99,RESOLUTION=1x720\nlist.m3u8\n",
+    })
+}
+
+/// Some of the pieces are at another host.
+pub fn piece_url(i: u64) -> str { "https://${if i % 3 == 1 { "b" } else { "a" }}.org/p$i.ts" }
+
+pub fn file_url(i: u64) -> str { "https://${if i == 7 { "b" } else { "a" }}.org/$i.bin" }
+
+priv fn World.any_url(mut w: World) -> str {
+    let n = w.pick(10)
+    if n == 9 { "https://a.org/9.m3u8" } else { file_url(n) }
+}
+
+priv fn World.any_id(mut w: World) -> u64 { if w.window.order.is_empty() { 1 } else { w.window.order[w.pick(w.window.order.len())] } }
+
+priv fn World.any_queue(mut w: World) -> Option<u64> { if w.pick(2) == 0 { .None } else { .Some(100 + w.pick(2)) } }
+
+/// A person does something.
+fn World.poke(mut w: World) {
+    let id = w.any_id()
+    match w.pick(25) {
+        0 | 1 | 2 | 3 | 4 => {
+            let url = w.any_url()
+            let queue = w.any_queue()
+            w.send(.Offer { value: Offer { queue, start: if w.pick(4) == 0 { .Later } else { .Now }, ..if w.pick(2) == 0 { with_cookie(url) } else { one_link(url) } } })
+        }
+        5 | 6 => w.send(.Pause { ids: [id] })
+        7 | 8 => w.send(.Resume { ids: [id] })
+        9 => w.send(.Restart { ids: [id] })
+        10 => w.send(.Remove { ids: [id, w.any_id()], files: w.pick(2) == 0 })
+        11 => w.send(.UndoRemove)
+        12 => w.send(.Reorder { ids: [id, w.any_id()], before: if w.pick(3) == 0 { .None } else { .Some(w.any_id()) } })
+        13 => {
+            let queue = w.any_queue()
+            w.send(.SetQueue { ids: [id], queue })
+        }
+        14 => w.send(if w.pick(2) == 0 { .StartQueue { id: 100 } } else { .StopQueue { id: 100 } })
+        15 => {
+            let s = w.window.settings[0].clone()
+            s.downloads.at_once = 1 + w.pick(4).to_u32()
+            s.downloads.connections = 1 + w.pick(9).to_u32()
+            s.downloads.retries = 1 + w.pick(5).to_u32()
+            w.send(.SetSettings { value: s })
+        }
+        16 => w.send(.EditDownload { id, change: .Limit(w.pick(3) * 1_000) })
+        17 => w.send(.EditDownload { id, change: .Name("${if w.pick(3) == 0 { "New" } else { "new" }} ${w.pick(3)}.bin") })
+        18 => w.send(.EditDownload { id, change: .Folder(w.path("/other/${w.pick(2)}")) })
+        19 => w.send(if w.pick(2) == 0 { .PauseAll } else { .ResumeAll })
+        20 => w.send(if w.pick(2) == 0 { .ClearFinished } else { .Watch { id: .Some(id) } })
+        21 => {
+            // The file on the server is another one now, or the server is in a bad mood.
+            let url = file_url(w.pick(9))
+            let change = w.pick(4)
+            let statuses: [u16; 4] = [403, 503, 404, 429]
+            let status = statuses[w.pick(4)]
+            let _ = w.web.modify(url) { mut s =>
+                if change == 0 { s.version += 1 }
+                s.refuses = if change == 1 { status } else { 0 }
+            }
+        }
+        22 => {
+            let url = w.any_url()
+            // On one that is there already it would only say where it is from.
+            let there = w.window.downloads.get_view(id) is .Some(d) && (d.status is .Finished || d.status is .Finishing)
+            if !there { w.send(.EditDownload { id, change: .Url(url) }) }
+        }
+        // Around the real program there is a real disk. `Program.be_strange` does it there.
+        23 => if !w.is_remote {
+            let folder = if w.pick(2) == 0 { "/dl" } else { "/other/${w.pick(2)}" }
+            let name = if w.pick(9) == 0 { "9.ts" } else { "${if w.pick(2) == 0 { "new " } else { "" }}${w.pick(3)}.bin" }
+            // Also where an unfinished file would be, or between the pieces of a stream.
+            let path = if w.pick(3) == 0 { "$folder/$name.part" } else if w.pick(4) == 0 { "$folder/9.ts.pieces/notes.txt" } else { "$folder/$name" }
+            w.put_strange(w.path(path), w.pick(4) == 0)
+        }
+        _ => w.pass(w.pick(30) * SECOND)
+    }
+}
+
+/// What a finished file has to be.
+priv fn World.expected(w: World, url: str) -> Vec<(u64, u64, u64, u64)> {
+    if !url.ends_with(".m3u8") {
+        let .Some(s) = w.web.get_view(url) else { return [] }
+        return if s.size == 0 { [] } else { [(0, s.size, tag_of(url, s), 0)] }
+    }
+    let out: Vec<(u64, u64, u64, u64)> = []
+    let at: u64 = 0
+    let i: u64 = 0
+    while w.web.get_view(piece_url(i)) is .Some(s) {
+        out.push((at, at + s.size, tag_of(piece_url(i), s), 0))
+        at += s.size
+        i += 1
+    }
+    out
+}
+
+pub fn World.check_files(mut w: World) {
+    for id in w.window.order.clone() {
+        let .Some(found) = w.window.downloads.get_view(id) else { return w.blame("$id is in the order only") }
+        let d = found.to_owned()
+        if w.astray.contains(id) { continue }
+        if !(d.status is .Finished) { return w.blame("$id is ${d.status}: ${d.fault}") }
+        let path = path_in(d.folder, d.name)
+        let .Some(file) = w.disk.get_view(w.key(path)) else { return w.blame("$path of $id is not there") }
+        let content = file.content()
+        let (length, clash) = (file.length, file.clash)
+        // An older version is as good, as long as it is one version.
+        // With the last byte it is the file of the link that it had then, whatever it gets later.
+        let wanted = w.expected(if d.kind is .Stream { "https://a.org/9.m3u8" } else { d.url })
+        let good = if d.kind is .Stream { content == wanted } else {
+            (content.is_empty() && length == 0) || (content.len() == 1 && content[0].0 == 0 && content[0].3 == 0 && content[0].1 == length)
+        }
+        if !good || clash { return w.blame("$path of $id (${d.url}) has $content ($length bytes, $clash) instead of $wanted") }
+        if d.size != .Some(length) { return w.blame("$path is $length long, and the list says ${d.size}") }
+    }
+}
+
+pub fn World.check_end(mut w: World) {
+    if w.e.runs.len() > 0 || !w.e.flows.is_empty() || w.flows.len() > 0 { return w.blame("something still runs") }
+    if !w.e.calls.is_empty() || w.e.checks.len() > 0 || w.e.moving.len() > 0 || w.e.parting.len() > 0 { return w.blame("something still waits for an answer") }
+    for i in w.e.list.items.clone() { if i.held { return w.blame("${i.view.id} is still held") } }
+    // The file and the window say the same as the engine.
+    let folded = fold_ledger(w.ledger.view_of())
+    let order: Vec<u64> = []
+    for line in folded.live { if read_item(w.ledger.view_of()[line.from..line.until]) is .Some(item) { order.push(item.view.id) } }
+    if order != w.window.order { return w.blame("the ledger has $order, the window ${w.window.order}") }
+}
+
+/// A run with everything that can happen, and then a calm in which all of it has to end well.
+priv fn World.live(mut w: World, turns: u64) {
+    fill_web(mut w)
+    w.open()
+    w.send(.SaveQueue { value: Queue { id: 0, name: "Two", ..default_realm().queues[0].clone() } })
+    for _ in 0..turns {
+        if w.pick(9) == 0 { w.poke() } else { let _ = w.step() }
+        if w.pick(300) == 0 { w.crash() }
+        if w.pick(300) == 0 {
+            w.quit()
+            w.open()
+        }
+        if !w.wrong.is_empty() { return }
+    }
+    w.trouble = 0
+    for i in 0..9u64 { let _ = w.web.modify(file_url(i)) { mut s => s.refuses = 0 } }
+    w.send(.StartQueue { id: 100 })
+    w.send(.StartQueue { id: 101 })
+    for _ in 0..3 {
+        w.send(.ResumeAll)
+        w.rest()
+        // What has changed on the server can only start over.
+        for id in w.window.order.clone() {
+            if w.window.downloads.get_view(id) is .Some(d) && (d.missing || !(d.status is .Finished)) { w.send(.Restart { ids: [id] }) }
+        }
+        w.rest()
+    }
+    w.check_files()
+    w.check_end()
+    // Nothing is left behind, but for what a crash has cut off from its line.
+    w.quit()
+    if w.cut_short == 0 { for what in w.litter() { w.blame("$what is left behind") } }
+}
+
+/// What a person wants instead of the usual: `7:200`, a first number and a second one.
+fn given_pair(name: str, first: u64, second: u64) -> (u64, u64) needs { std.sys.Env } {
+    let given = std.text.split(std.sys.Env.var_non_empty(name) ?? "", ":")
+    if given.len() != 2 { return (first, second) }
+    (std.num.parse_u64(given[0]) ?? first, std.num.parse_u64(given[1]) ?? second)
+}
+
+/// The seeds of one test. `BLOODLUST_SEEDS=5000:20000` takes 20 000 from 5000 on, and
+/// `BLOODLUST_TURNS` says how long each one lives.
+priv fn live_all(trouble: u64) needs { std.sys.Env, std.test.Asserts } {
+    let (from, count) = given_pair("BLOODLUST_SEEDS", 0, 1_500)
+    let turns = std.num.parse_u64(std.sys.Env.var_non_empty("BLOODLUST_TURNS") ?? "600") ?? 600
+    for seed in from..from + count {
+        let w = World.new(seed)
+        w.trouble = trouble
+        w.live(turns)
+        if w.wrong.is_empty() { continue }
+        // Once more, to hear how it came to that.
+        let again = World.new(seed)
+        again.trouble = trouble
+        again.tells = true
+        again.live(turns)
+        std.test.fail_msg("seed $seed: ${w.wrong}\n${again.told()}")
+    }
+}
+
+test "whatever a person does, every file is whole in the end" { provide { std.sys.Host } { live_all(0) } }
+
+test "with some faults, every file is whole in the end" { provide { std.sys.Host } { live_all(5) } }
+
+test "with many faults, every file is whole in the end" { provide { std.sys.Host } { live_all(10) } }
+
+test "with nothing but trouble, every file is whole in the end" { provide { std.sys.Host } { live_all(15) } }

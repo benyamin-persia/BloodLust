@@ -1,0 +1,103 @@
+/// Checksums, one after the other: of files that were just fetched, and of finished ones when
+/// somebody asks.
+namespace bloodlust_core
+
+pub struct Check {
+    pub work: u64
+    /// The download.
+    pub id: u64
+    /// The run that waits for it, or 0 for a finished file.
+    pub run: u64
+    pub path: str
+    pub algorithm: Algorithm
+    pub started: bool = false
+}
+
+/// Puts a check behind the others. The number of a finished file's check is 0 as its run.
+pub fn Engine.start_check(mut e: Engine, id: u64, run: u64, path: str, algorithm: Algorithm) -> u64 {
+    let work = e.number()
+    e.checks.push(Check { work, id, run, path: path.clone(), algorithm })
+    e.next_check()
+    work
+}
+
+priv fn Engine.next_check(mut e: Engine) {
+    if e.checks.is_empty() || e.checks[0].started { return }
+    e.checks[0].started = true
+    let c: view Check = e.checks[0]
+    e.out.push(.Run(.Digest { id: c.id, work: c.work, path: c.path.clone(), algorithm: c.algorithm }))
+}
+
+/// Nobody waits for it any more. The lane says when it has let go of the file.
+pub fn Engine.stop_check(mut e: Engine, work: u64) {
+    let .Some(i) = e.checks.find_index({ c => c.work == work }) else { return }
+    if e.checks[i].started { e.out.push(.Stop { work }) } else { let _ = e.checks.try_remove(i) }
+}
+
+pub fn Engine.digesting(mut e: Engine, work: u64, read: u64) {
+    let .Some(i) = e.checks.find_index({ c => c.work == work }) else { return }
+    let id = e.checks[i].id
+    e.list.edit(id, Dirt { show: true }) { mut item => item.view.checksum = with_read(item.view.checksum, .Some(read), "") }
+}
+
+priv fn with_read(sum: Option<Checksum>, read: Option<u64>, found: str) -> Option<Checksum> {
+    let .Some(old) = sum else { return .None }
+    .Some(Checksum { read, found: found.clone(), ..old.clone() })
+}
+
+pub fn Engine.digested(mut e: Engine, work: u64, move end: Option<Result<str, Trouble>>) {
+    let .Some(at) = e.checks.find_index({ c => c.work == work }) else { return }
+    let check = e.checks.remove(at) catch { NotFound => return }
+    e.next_check()
+    let found = if end is .Some(.Ok(hex)) { hex.clone() } else { "" }
+    e.list.change(check.id) { mut item => item.view.checksum = with_read(item.view.checksum, .None, found) }
+    let expected = if e.list.view(check.id) is .Some(item) && item.view.checksum is .Some(sum) { sum.expected.clone() } else { "" }
+    if e.run_with(check.run) is .Some(i) && e.runs[i].work == work {
+        if end is .Some(.Err(trouble)) {
+            let (fault, _) = judge(trouble, false)
+            return e.fail(i, move fault)
+        }
+        return e.checked(i, expected, found)
+    }
+    if check.run != 0 { return }
+    match move end {
+        .Some(.Ok(_)) => if !expected.is_empty() {
+            if expected == found {
+                e.notice(.Good, "The checksum matches.", "The file is exactly what it should be.", .Show { id: check.id })
+            } else {
+                e.notice(.Bad, "The checksum does not match.", "The file is damaged, or is not the one you expected.", .Show { id: check.id })
+            }
+        }
+        .Some(.Err(_)) => e.notice(.Bad, "The file cannot be read.", "Check that it is still in its folder.", .Show { id: check.id })
+        .None => {}
+    }
+}
+
+/// The checksum that a person has written, or none for an empty text. When it is something else the
+/// window hears of it, and nothing is to be changed.
+pub fn Engine.sum_from(mut e: Engine, text: str) -> Option<Option<Checksum>> {
+    let sum = read_checksum(text)
+    if sum is .None && !text.trim().is_empty() {
+        e.notice(.Bad, "This is not a checksum.", "It has 32, 40, 64 or 128 hex digits.", .None)
+        return .None
+    }
+    .Some(sum)
+}
+
+/// Works out the checksum of a finished file.
+pub fn Engine.verify(mut e: Engine, id: u64, algorithm: Algorithm, expected: str) {
+    let .Some(item) = e.list.view(id) else { return }
+    if !(item.view.status is .Finished) || item.view.missing || item.held { return }
+    let .Some(read) = e.sum_from(expected) else { return }
+    let sum = read ?? Checksum { algorithm, expected: "", found: "", read: .None }
+    let path = path_in(item.view.folder, item.view.name)
+    let started = Checksum { read: .Some(0), ..sum.clone() }
+    e.forget_checks(id)
+    e.list.change(id) { mut item => item.view.checksum = .Some(started.clone()) }
+    let _ = e.start_check(id, 0, path, sum.algorithm)
+}
+
+/// Ends the checks of a download that is gone, moved, or asked for another one.
+pub fn Engine.forget_checks(mut e: Engine, id: u64) {
+    for work in [c.work for c in e.checks if c.id == id && c.run == 0] { e.stop_check(work) }
+}

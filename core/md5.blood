@@ -1,0 +1,139 @@
+/// MD5 of data that comes in pieces, for checksums that people find beside a file. It says that a file
+/// arrived whole, and nothing about who made it.
+namespace bloodlust_core
+
+pub struct Md5 {
+    state: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]
+    /// The start of a block that is not full yet.
+    held: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    length: u64 = 0
+}
+
+pub fn Md5.update(mut h: Md5, data: [u8]) {
+    h.length += data.len()
+    let at: u64 = 0
+    if h.held.len() > 0 {
+        at = std.num.min(64 - h.held.len(), data.len())
+        h.held.push_bytes(data[0..at])
+        if h.held.len() < 64 { return }
+        md5_blocks(mut h.state, h.held.view_of())
+        h.held.clear()
+    }
+    let whole = (data.len() - at) / 64 * 64
+    md5_blocks(mut h.state, data[at..at + whole])
+    h.held.push_bytes(data[at + whole..data.len()])
+}
+
+pub fn Md5.finish(mut h: Md5) -> str {
+    let bits = h.length * 8
+    h.held.push_byte(0x80)
+    while h.held.len() % 64 != 56 { h.held.push_byte(0) }
+    h.held.push_u64_le(bits)
+    md5_blocks(mut h.state, h.held.view_of())
+    let out: [u8; 16] = [0; 16]
+    for i in 0..4u64 { std.bytes.store_u32_le_slice(mut out, i * 4, h.state[i]) }
+    std.enc.hex_str(out)
+}
+
+// The part of a step that does not need the step before is worked out first. `black_box` keeps the
+// compiler from adding it the other way around, which costs a third of the speed.
+@inline(always) @overflow(wrap)
+priv fn md5_f(a: u32, b: u32, c: u32, d: u32, x: u32, k: u32, s: u32) -> u32 {
+    b + ((a + x + k).black_box() + (d ^ (b & (c ^ d)))).rotate_left(s)
+}
+
+@inline(always) @overflow(wrap)
+priv fn md5_g(a: u32, b: u32, c: u32, d: u32, x: u32, k: u32, s: u32) -> u32 {
+    b + ((a + x + k).black_box() + (c & ~d) + (b & d)).rotate_left(s)
+}
+
+@inline(always) @overflow(wrap)
+priv fn md5_h(a: u32, b: u32, c: u32, d: u32, x: u32, k: u32, s: u32) -> u32 {
+    b + ((a + x + k).black_box() + (b ^ (c ^ d))).rotate_left(s)
+}
+
+@inline(always) @overflow(wrap)
+priv fn md5_i(a: u32, b: u32, c: u32, d: u32, x: u32, k: u32, s: u32) -> u32 {
+    b + ((a + x + k).black_box() + (c ^ (b | ~d))).rotate_left(s)
+}
+
+@inline(always) @overflow(wrap)
+priv fn word(block: [u8], i: u64) -> u32 { std.bytes.load_u32_le(block, i * 4) }
+
+@overflow(wrap)
+priv fn md5_blocks(mut h: [u32; 4], data: [u8]) {
+    let at: u64 = 0
+    while at + 64 <= data.len() {
+        let m: [u8] = data[at..at + 64]
+        let (a, b, c, d) = (h[0], h[1], h[2], h[3])
+        a = md5_f(a, b, c, d, word(m, 0), 0xd76aa478, 7)
+        d = md5_f(d, a, b, c, word(m, 1), 0xe8c7b756, 12)
+        c = md5_f(c, d, a, b, word(m, 2), 0x242070db, 17)
+        b = md5_f(b, c, d, a, word(m, 3), 0xc1bdceee, 22)
+        a = md5_f(a, b, c, d, word(m, 4), 0xf57c0faf, 7)
+        d = md5_f(d, a, b, c, word(m, 5), 0x4787c62a, 12)
+        c = md5_f(c, d, a, b, word(m, 6), 0xa8304613, 17)
+        b = md5_f(b, c, d, a, word(m, 7), 0xfd469501, 22)
+        a = md5_f(a, b, c, d, word(m, 8), 0x698098d8, 7)
+        d = md5_f(d, a, b, c, word(m, 9), 0x8b44f7af, 12)
+        c = md5_f(c, d, a, b, word(m, 10), 0xffff5bb1, 17)
+        b = md5_f(b, c, d, a, word(m, 11), 0x895cd7be, 22)
+        a = md5_f(a, b, c, d, word(m, 12), 0x6b901122, 7)
+        d = md5_f(d, a, b, c, word(m, 13), 0xfd987193, 12)
+        c = md5_f(c, d, a, b, word(m, 14), 0xa679438e, 17)
+        b = md5_f(b, c, d, a, word(m, 15), 0x49b40821, 22)
+        a = md5_g(a, b, c, d, word(m, 1), 0xf61e2562, 5)
+        d = md5_g(d, a, b, c, word(m, 6), 0xc040b340, 9)
+        c = md5_g(c, d, a, b, word(m, 11), 0x265e5a51, 14)
+        b = md5_g(b, c, d, a, word(m, 0), 0xe9b6c7aa, 20)
+        a = md5_g(a, b, c, d, word(m, 5), 0xd62f105d, 5)
+        d = md5_g(d, a, b, c, word(m, 10), 0x02441453, 9)
+        c = md5_g(c, d, a, b, word(m, 15), 0xd8a1e681, 14)
+        b = md5_g(b, c, d, a, word(m, 4), 0xe7d3fbc8, 20)
+        a = md5_g(a, b, c, d, word(m, 9), 0x21e1cde6, 5)
+        d = md5_g(d, a, b, c, word(m, 14), 0xc33707d6, 9)
+        c = md5_g(c, d, a, b, word(m, 3), 0xf4d50d87, 14)
+        b = md5_g(b, c, d, a, word(m, 8), 0x455a14ed, 20)
+        a = md5_g(a, b, c, d, word(m, 13), 0xa9e3e905, 5)
+        d = md5_g(d, a, b, c, word(m, 2), 0xfcefa3f8, 9)
+        c = md5_g(c, d, a, b, word(m, 7), 0x676f02d9, 14)
+        b = md5_g(b, c, d, a, word(m, 12), 0x8d2a4c8a, 20)
+        a = md5_h(a, b, c, d, word(m, 5), 0xfffa3942, 4)
+        d = md5_h(d, a, b, c, word(m, 8), 0x8771f681, 11)
+        c = md5_h(c, d, a, b, word(m, 11), 0x6d9d6122, 16)
+        b = md5_h(b, c, d, a, word(m, 14), 0xfde5380c, 23)
+        a = md5_h(a, b, c, d, word(m, 1), 0xa4beea44, 4)
+        d = md5_h(d, a, b, c, word(m, 4), 0x4bdecfa9, 11)
+        c = md5_h(c, d, a, b, word(m, 7), 0xf6bb4b60, 16)
+        b = md5_h(b, c, d, a, word(m, 10), 0xbebfbc70, 23)
+        a = md5_h(a, b, c, d, word(m, 13), 0x289b7ec6, 4)
+        d = md5_h(d, a, b, c, word(m, 0), 0xeaa127fa, 11)
+        c = md5_h(c, d, a, b, word(m, 3), 0xd4ef3085, 16)
+        b = md5_h(b, c, d, a, word(m, 6), 0x04881d05, 23)
+        a = md5_h(a, b, c, d, word(m, 9), 0xd9d4d039, 4)
+        d = md5_h(d, a, b, c, word(m, 12), 0xe6db99e5, 11)
+        c = md5_h(c, d, a, b, word(m, 15), 0x1fa27cf8, 16)
+        b = md5_h(b, c, d, a, word(m, 2), 0xc4ac5665, 23)
+        a = md5_i(a, b, c, d, word(m, 0), 0xf4292244, 6)
+        d = md5_i(d, a, b, c, word(m, 7), 0x432aff97, 10)
+        c = md5_i(c, d, a, b, word(m, 14), 0xab9423a7, 15)
+        b = md5_i(b, c, d, a, word(m, 5), 0xfc93a039, 21)
+        a = md5_i(a, b, c, d, word(m, 12), 0x655b59c3, 6)
+        d = md5_i(d, a, b, c, word(m, 3), 0x8f0ccc92, 10)
+        c = md5_i(c, d, a, b, word(m, 10), 0xffeff47d, 15)
+        b = md5_i(b, c, d, a, word(m, 1), 0x85845dd1, 21)
+        a = md5_i(a, b, c, d, word(m, 8), 0x6fa87e4f, 6)
+        d = md5_i(d, a, b, c, word(m, 15), 0xfe2ce6e0, 10)
+        c = md5_i(c, d, a, b, word(m, 6), 0xa3014314, 15)
+        b = md5_i(b, c, d, a, word(m, 13), 0x4e0811a1, 21)
+        a = md5_i(a, b, c, d, word(m, 4), 0xf7537e82, 6)
+        d = md5_i(d, a, b, c, word(m, 11), 0xbd3af235, 10)
+        c = md5_i(c, d, a, b, word(m, 2), 0x2ad7d2bb, 15)
+        b = md5_i(b, c, d, a, word(m, 9), 0xeb86d391, 21)
+        h[0] += a
+        h[1] += b
+        h[2] += c
+        h[3] += d
+        at += 64
+    }
+}

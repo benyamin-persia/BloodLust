@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<title>BloodLust</title>
+		<link rel="stylesheet" href="look.css">
+		<link rel="stylesheet" href="popup.css">
+		<script type="module" src="popup.js"></script>
+	</head>
+	<body>
+		<header>
+			<img class="drop" src="icons/drop.svg" alt="">
+			<img class="title" src="icons/title.svg" alt="BloodLust">
+			<button id="settings">Settings</button>
+		</header>
+
+		<section id="trouble" class="slab" role="status" hidden>
+			<p></p>
+			<button class="main" id="repair"></button>
+		</section>
+
+		<section id="rules">
+			<label>
+				<span>Take downloads over</span>
+				<input type="checkbox" id="takes">
+			</label>
+			<label id="here">
+				<span></span>
+				<input type="checkbox" id="spare">
+			</label>
+		</section>
+
+		<section id="found" hidden>
+			<h2>On this page</h2>
+			<ul></ul>
+		</section>
+
+		<section id="running" hidden>
+			<h2>Downloads</h2>
+			<ul></ul>
+			<div class="actions">
+				<button id="pause">Pause all</button>
+				<button id="resume">Resume all</button>
+				<button class="main" id="show">Open BloodLust</button>
+			</div>
+		</section>
+	</body>
+</html>

@@ -1,0 +1,41 @@
+namespace bloodlust_core
+
+test "a new realm is read back as it was written" {
+    let r = default_realm()
+    r.sites.push(Site { id: 200, host: "a", connections: 1, limit: 2, user_agent: "b", user: "c", password: "", has_password: true })
+    r.marks.push(Mark { queue: 100, started: -5, stop_at: .Some(7) })
+    r.last_id = 200
+    assert read_realm(pretty_json(std.json.encode(r)))? == r
+    let less = r.clone()
+    less.last_id = 3
+    assert read_realm(std.json.encode(less))?.last_id == 200
+}
+
+test "a damaged realm is said to be damaged" {
+    for text in ["", "{}", "[]", "{\"queues\":[],\"categories\":[],\"sites\":[1],\"marks\":[],\"lastId\":1,\"askedUpdate\":0}"] {
+        assert (try read_realm(text)).is_err()
+    }
+}
+
+test "files find their category" {
+    let r = default_realm()
+    r.categories.push(Category { id: 50, name: "Mine", sign: "", folder: "", extensions: [], sites: ["example.org"] })
+    r.categories.push(Category { id: 51, name: "Mine too", sign: "", folder: "", extensions: ["zip"], sites: ["example.org"] })
+    let rows: [(str, str, Option<u64>); 8] = [
+        ("a.ZIP", "https://other.net/a", .Some(1)), ("a.tar.gz", "https://other.net/a", .Some(1)), ("a.iso", "https://other.net/a", .Some(7)),
+        ("a.unknown", "https://other.net/a", .None), ("zip", "https://other.net/a", .None), (".zip", "https://other.net/a", .None),
+        ("a.iso", "https://cdn.example.org/a", .Some(50)), ("a.zip", "https://example.org/a", .Some(51)),
+    ]
+    for row in rows { assert r.category_of(row.0, row.1) == row.2 }
+}
+
+test "the site that says it most exactly has the rules" {
+    let r = default_realm()
+    assert r.site_of("https://a.example.org/") is .None
+    for (id, host) in [(1u64, "example.org"), (2, "a.example.org"), (3, "*"), (4, "b.net")] {
+        r.sites.push(Site { id, host: host.clone(), connections: 0, limit: 0, user_agent: "", user: "", password: "", has_password: false })
+    }
+    for (url, id) in [("https://a.example.org/x", 2u64), ("https://example.org/", 1), ("http://c.com/", 3), ("nonsense", 3)] {
+        assert r.site_of(url) is .Some(s) && s.id == id
+    }
+}

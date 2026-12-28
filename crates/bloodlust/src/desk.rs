@@ -1,0 +1,340 @@
+//! What the program does with the rest of the desktop: messages and sounds, links that are
+//! copied, the start with the system, and a computer that stays awake.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bloodlust_host::awake::Awake;
+use bloodlust_host::{notify, sound, system};
+use bloodlust_link::protocol::{Category, Download, Id, Settings, Status, Tone, Via};
+use rune::{ClipboardContent, CloseResponse, Tx};
+
+use crate::app::State;
+use crate::args::is_web;
+use crate::figures;
+use crate::sounds;
+use crate::tray::Sign;
+use crate::window;
+
+#[derive(Default)]
+pub(crate) struct Desk {
+    pub(crate) tray: Option<Sign>,
+    awake: Option<Awake>,
+    /// Whether a person is in the window now, and sees everything without a message.
+    here: bool,
+    /// Whether there is a desktop at all. On some systems it may only be touched while the loop of
+    /// a real window runs, so nothing here does anything without it.
+    there: bool,
+}
+
+impl Desk {
+    /// The desktop around a window. `there` is false for a window that only a test looks into.
+    pub(crate) fn around(there: bool) -> Self {
+        Self {
+            there,
+            ..Self::default()
+        }
+    }
+}
+
+/// What came to an end since the last look.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ends {
+    pub(crate) finished: Vec<Id>,
+    pub(crate) failed: Vec<Id>,
+}
+
+/// Those of `changed` that end now. What was so before does not end, and what nobody had heard
+/// of is an old one that the core tells about as it starts.
+pub(crate) fn ends(before: &HashMap<Id, Arc<Download>>, changed: &[Download]) -> Ends {
+    let mut ends = Ends::default();
+    for new in changed {
+        let Some(old) = before.get(&new.id).filter(|old| old.status != new.status) else {
+            continue;
+        };
+        match new.status {
+            Status::Finished if !old.missing => ends.finished.push(new.id),
+            Status::Failed => ends.failed.push(new.id),
+            _ => {}
+        }
+    }
+    ends
+}
+
+impl State {
+    /// Another state of the settings has come. `old` is `None` at the start.
+    pub(crate) fn settle(&mut self, old: Option<&Settings>) {
+        let Some(settings) = self.core.settings.clone() else {
+            return;
+        };
+        let problem = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.let_browsers_in(&settings.browser).err());
+        if let Some(problem) = problem {
+            let hint = format!("Try another port in the settings. {problem}");
+            self.tell(Tone::Bad, "The browser cannot reach BloodLust.", &hint);
+        }
+        if !self.desk.there {
+            return;
+        }
+        let system = &settings.system;
+        if system.tray != self.desk.tray.is_some() {
+            self.desk.tray = system.tray.then(Sign::hang).flatten();
+        }
+        if let Some(old) = old
+            && old.system.start_with_system != system.start_with_system
+        {
+            start_with_system(system.start_with_system);
+        }
+        self.stay_awake();
+    }
+
+    /// Holds the computer awake for as long as something runs, and tells the tray.
+    pub(crate) fn stay_awake(&mut self) {
+        if !self.desk.there {
+            return;
+        }
+        let settings = self.core.settings.as_ref();
+        let wanted = settings.is_some_and(|settings| settings.system.keep_awake)
+            && self.core.pulse.running > 0;
+        if wanted != self.desk.awake.is_some() {
+            self.desk.awake = wanted
+                .then(|| Awake::hold("Downloads are running"))
+                .flatten();
+        }
+        if let Some(tray) = &self.desk.tray {
+            tray.tell(&self.core.pulse);
+        }
+    }
+
+    pub(crate) fn is_here(&mut self, here: bool, _: &mut Tx) {
+        self.desk.here = here;
+    }
+
+    /// The window is closed, and the program may go on in the tray. Nobody says then that the
+    /// person has left the window.
+    pub(crate) fn closed(&mut self, _: &mut Tx) {
+        self.desk.here = false;
+        self.moves.unsee();
+        window::leave();
+    }
+
+    /// Says what came to an end, where a person who looks elsewhere notices it.
+    pub(crate) fn announce(&self, ends: &Ends) {
+        let Some(settings) = self.core.settings.as_ref().filter(|_| self.desk.there) else {
+            return;
+        };
+        let (system, sounds) = (&settings.system, settings.look.sounds);
+        if sounds && !ends.finished.is_empty() {
+            play(sounds::bell);
+        } else if sounds && !ends.failed.is_empty() {
+            play(sounds::knock);
+        }
+        if self.desk.here {
+            return;
+        }
+        let all = [
+            (system.notify_finished, "Finished", &ends.finished),
+            (system.notify_failed, "Failed", &ends.failed),
+        ];
+        for (wanted, title, ids) in all {
+            if let Some((body, id)) = self.message(ids).filter(|_| wanted) {
+                // The desktop may take its time to answer.
+                std::thread::spawn(move || notify::post(title, &body, &id));
+            }
+        }
+    }
+
+    /// The words of a message, and the name under which a click on it comes back.
+    fn message(&self, ids: &[Id]) -> Option<(String, String)> {
+        let first = self.core.downloads.get(ids.first()?)?;
+        let body = match ids.len() - 1 {
+            0 => first.name.clone(),
+            more => format!("{} and {} more", first.name, figures::grouped(more)),
+        };
+        Some((body, first.id.to_string()))
+    }
+
+    /// Somebody clicked on a message.
+    pub(crate) fn message_clicked(id: &str) {
+        window::show();
+        if let Ok(id) = id.parse() {
+            window::update(move |state, tx| state.show(id, tx));
+        }
+    }
+
+    /// Something was copied somewhere.
+    pub(crate) fn clipboard_changed(&mut self, tx: &mut Tx) {
+        let settings = self.core.settings.as_ref();
+        let wanted = settings.is_some_and(|settings| settings.system.watch_clipboard);
+        // What is copied in this window comes from the list. A dialog is not to be disturbed.
+        if wanted && !self.desk.here && self.form.is_none() {
+            tx.read_clipboard(|state: &mut Self, content: &ClipboardContent, _| {
+                let links = files_in(content.text(), &state.core.categories);
+                if !links.is_empty() {
+                    window::show();
+                    state.offer(Via::Clipboard, links.join("\n"));
+                }
+            });
+        }
+    }
+
+    /// Whether everything can go on without the window, and be found again.
+    pub(crate) fn is_in_tray(&self) -> bool {
+        self.desk.tray.as_ref().is_some_and(Sign::is_seen)
+    }
+
+    /// The button that closes the window, or its key. With a sign in the tray everything goes on.
+    pub(crate) fn may_close(&mut self, tx: &mut Tx) -> CloseResponse {
+        // From either of them it can be opened again.
+        if self.familiar.is_there() || self.is_in_tray() {
+            return CloseResponse::Close;
+        }
+        tx.request_quit();
+        CloseResponse::Defer
+    }
+}
+
+/// The first time a sound has to be made, and some systems wait for the one before.
+fn play(sound: fn() -> &'static [u8]) {
+    std::thread::spawn(move || sound::play(sound()));
+}
+
+/// The desktop may take its time, and may refuse.
+fn start_with_system(on: bool) {
+    std::thread::spawn(move || {
+        let refused = match system::start_with_system(on) {
+            Ok(now) if now == on => return,
+            Ok(_) => "Allow it in the settings of your system.".to_owned(),
+            Err(problem) => problem,
+        };
+        window::update(move |state, _| {
+            state.tell(
+                Tone::Bad,
+                "The start with the system could not be changed.",
+                &refused,
+            );
+        });
+    });
+}
+
+/// The links in a copied text, when it is nothing but links to files. An address that somebody
+/// copies to send it to a friend is none of our business.
+fn files_in<'a>(text: &'a str, categories: &[Category]) -> Vec<&'a str> {
+    let known = |ending: &str| {
+        let endings = categories.iter().flat_map(|own| &own.extensions);
+        endings
+            .into_iter()
+            .any(|own| own.eq_ignore_ascii_case(ending))
+    };
+    let is_file = |link: &str| {
+        let path = link.split(['?', '#']).next().unwrap_or_default();
+        let name = path
+            .splitn(4, '/')
+            .nth(3)
+            .and_then(|path| path.rsplit('/').next());
+        let ending = name.and_then(|name| name.rsplit_once('.'));
+        ending.is_some_and(|(_, ending)| known(ending))
+    };
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.iter().all(|word| is_web(word) && is_file(word)) {
+        words
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bloodlust_link::protocol::{Event, Pulse};
+    use rune::Env;
+
+    use super::*;
+
+    /// Some systems end a program that touches the desktop without the loop of a window.
+    #[test]
+    fn a_window_that_only_a_test_sees_leaves_the_desktop_alone() {
+        let mut state = State::new();
+        state.apply(Event::Pulse(Pulse {
+            running: 1,
+            ..Pulse::default()
+        }));
+        let mut settings = crate::scenes::settings();
+        settings.system.tray = true;
+        settings.system.keep_awake = true;
+        state.apply(Event::Settings(settings));
+        assert!(state.desk.tray.is_none() && state.desk.awake.is_none());
+    }
+
+    /// In the tray, messages are all that a person hears of it.
+    #[test]
+    fn nobody_is_in_a_window_that_is_closed() {
+        let mut window =
+            crate::app(State::poll_at).headless_runtime((800.0, 600.0), Env::new(true, 1.0));
+        window.update(|state, tx| {
+            state.is_here(true, tx);
+            state.closed(tx);
+            assert!(!state.desk.here);
+        });
+    }
+
+    fn of(id: Id, status: Status) -> Download {
+        Download {
+            id,
+            status,
+            ..Download::default()
+        }
+    }
+
+    #[test]
+    fn only_what_ends_now_is_announced() {
+        let before = [
+            of(1, Status::Running),
+            of(2, Status::Finished),
+            of(3, Status::Running),
+            of(4, Status::Failed),
+            of(5, Status::Running),
+        ];
+        let before = before.map(|own| (own.id, Arc::new(own))).into();
+        let changed = [
+            of(1, Status::Finished),
+            of(2, Status::Finished),
+            of(3, Status::Failed),
+            of(4, Status::Failed),
+            of(5, Status::Paused),
+            // The core tells about an old one.
+            of(6, Status::Finished),
+        ];
+        let wanted = Ends {
+            finished: vec![1],
+            failed: vec![3],
+        };
+        assert_eq!(ends(&before, &changed), wanted);
+    }
+
+    #[test]
+    fn only_links_to_files_are_worth_a_question() {
+        let categories = [Category {
+            extensions: vec!["iso".to_owned(), "zip".to_owned()],
+            ..Category::default()
+        }];
+        let of = |text| files_in(text, &categories).len();
+        assert_eq!(of("https://example.org/a.iso"), 1);
+        assert_eq!(
+            of("https://example.org/a.ISO?key=1#top\n http://example.org/b/c.zip "),
+            2
+        );
+        for text in [
+            "",
+            "https://example.org",
+            "https://example.iso",
+            "https://example.org/news.html",
+            "https://example.org/a.iso/",
+            "look at https://example.org/a.iso",
+            "a.iso",
+        ] {
+            assert_eq!(of(text), 0, "{text}");
+        }
+    }
+}

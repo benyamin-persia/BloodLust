@@ -1,0 +1,86 @@
+namespace bloodlust_core
+
+/// In what a person has written.
+priv fn typed(text: str) -> Links { find_links(text, { _ => .None }) }
+
+priv fn urls(text: str) -> Vec<str> { [a.url.clone() for a in typed(text).found] }
+
+test "links are found in any text" {
+    let rows: [(str, str); 21] = [
+        ("https://a.org/x.zip", "https://a.org/x.zip"),
+        ("Get it at https://a.org/x.zip, or (http://b.org/y_(1).zip).", "https://a.org/x.zip http://b.org/y_(1).zip"),
+        ("<a href=\"https://a.org/x\">x</a> 'https://b.org/y'", "https://a.org/x https://b.org/y"),
+        ("[https://a.org/x](https://a.org/y)", "https://a.org/x https://a.org/y"),
+        ("[here](https://a.org/y).", "https://a.org/y"),
+        ("https://a.org/1,https://a.org/2;http://a.org/3", "https://a.org/1 https://a.org/2 http://a.org/3"),
+        ("https://web.org/web/2020/https://a.org/x", "https://web.org/web/2020/https://a.org/x"),
+        ("https://a.org/x\r\nhttps://a.org/x\n\thttps://a.org/y", "https://a.org/x https://a.org/y"),
+        ("HTTPS://A.org/X", "https://a.org/X"),
+        ("example.org/file.tar.gz, example.org:8080/a/b.iso!", "https://example.org/file.tar.gz https://example.org:8080/a/b.iso"),
+        ("and/or 1/2 e.g. a.b/ /home/me/a.zip C:\\dir\\a.zip me@a.org/x.zip v1.2/a.zip a..org/x.zip", ""),
+        ("ftp://a.org/x magnet:?xt=1 file:///etc/passwd javascript:alert(1)", ""),
+        ("https://a.org/f[1-3].zip", "https://a.org/f1.zip https://a.org/f2.zip https://a.org/f3.zip"),
+        ("(https://a.org/{x,y}/[08-09])", "https://a.org/x/08 https://a.org/x/09 https://a.org/y/08 https://a.org/y/09"),
+        ("http://[::1]:80/x", "http://[::1]/x"),
+        ("https://a.org/x#top https://a.org/x", "https://a.org/x"),
+        ("https://a.org/ä b", "https://a.org/%C3%A4"),
+        ("http:// https://", ""),
+        ("https://a.org", "https://a.org/"),
+        ("https://a.org/?a=1&b=[x]", "https://a.org/?a=1&b=[x]"),
+        ("", ""),
+    ]
+    for (text, wanted) in rows { assert std.text.join(urls(text), " ") == wanted }
+}
+
+test "a login in a link is taken out of it" {
+    let .Some(a) = read_address("https://me%40x:a%3Ab@a.org:81/x@y?z=@") else { return std.test.fail_msg("no address") }
+    assert a == Address { url: "https://a.org:81/x@y?z=@", user: "me@x", password: "a:b" }
+    let .Some(b) = read_address("a.org/x") else { return std.test.fail_msg("no address") }
+    assert b.url == "https://a.org/x" && b.user.is_empty()
+    assert read_address("not a link at all") is .None && read_address("ftp://a.org/x") is .None && read_address("") is .None
+}
+
+test "there is an end to the links" {
+    let all = typed("https://a.org/[1-1500] https://b.org/[1-1500]\nhttps://a.org/[1-1500]")
+    assert all.found.len() == MOST_LINKS && all.left_out == 1_000
+}
+
+test "a text with links without end is read to a point, and that is said" {
+    let other = std.text.join(["https://a$i.org/[1-2000].zip" for i in 0..20_000u64], "\n")
+    // The same ones again and again are as much work.
+    let same = std.text.join(["https://a.org/[1-2000].zip" for _ in 0..20_000u64], " ")
+    for text in [other, same] {
+        let all = typed(text)
+        assert all.found.len() == MOST_LINKS && all.left_out_words() == "Only the beginning of this text was read. BloodLust takes 2,000 links at a time."
+    }
+    assert typed("https://a.org/[1-2000].zip").left_out_words() == ""
+    // A link that is too long for a pattern is one link.
+    let long = "https://a.org/${std.text.repeat("a", 9_000)}[1-2000]"
+    assert urls(long) == [long]
+}
+
+test "whatever stands around a link, it is found as it was" {
+    let found: u64 = 0
+    for seed in 0..1_000u64 {
+        let t = std.tape.fresh(seed)
+        let before: [str; 9] = ["", "(", "\"", "see ", "\n", "[", "x: ", "<", "'"]
+        let after: [str; 9] = ["", ")", "\"", ".", ",\n", "]", "! ", ">", "?'"]
+        let bits: [str; 12] = ["a", "file", ".zip", "/", "-", "_", "%20", "(1)", "~", "x.tar.gz", "9", "+"]
+        let junk: [str; 12] = ["http", "://", "https:", "[", "]", "{a,", "}", " ", "é", "@", ".", "/"]
+        for _ in 0..20 {
+            let path = "z"
+            for _ in 0..t.pick(6) { path.push(bits[t.pick(12)]) }
+            path.push("e")
+            let link = "https://h${t.pick(9)}.org/$path"
+            assert urls("${before[t.pick(9)]}$link${after[t.pick(9)]}") == [link]
+            let mess = ""
+            for _ in 0..t.pick(30) { mess.push(if t.pick(2) == 0 { junk[t.pick(12)] } else { bits[t.pick(12)] }) }
+            for a in typed(mess).found {
+                found += 1
+                assert a.url.starts_with("http") && read_address(a.url) == .Some(Address { user: "", password: "", ..a.clone() })
+            }
+        }
+    }
+    // The cases reach what they are for.
+    assert found > 100
+}

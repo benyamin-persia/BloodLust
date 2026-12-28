@@ -1,0 +1,27 @@
+/// Whom the secrets of a download are for.
+namespace bloodlust_core
+
+/// What any server may hear. Every other header may be a secret, whatever its name is.
+priv const HARMLESS: [str; 4] = ["accept", "accept-language", "origin", "user-agent"]
+
+/// Whether `to` may know what was given for `given`: only the same host, and never in the open what
+/// was meant for HTTPS. The window has the same rule for redirects, and `fixtures/homes.jsonl` holds
+/// both to it.
+pub fn is_home(given: str, to: str) -> bool {
+    let (host, other) = (host_of(given), host_of(to))
+    host is .Some(_) && host == other && !is_opened(given, to)
+}
+
+/// `to` is read by anyone on the way, and `given` was not.
+pub fn is_opened(given: str, to: str) -> bool { given.starts_with("https:") && !to.starts_with("https:") }
+
+priv fn is_harmless(header: str) -> bool {
+    let low = std.text.ascii_lower_str(header)
+    HARMLESS.any { h => h == low }
+}
+
+/// Whether a header that was given for one address goes to another.
+pub fn goes_along(header: str, given: str, to: str) -> bool { is_harmless(header) || is_home(given, to) }
+
+/// Whether it has anything that only its own host may hear.
+pub fn Item.has_secrets(item: Item) -> bool { !item.view.user.is_empty() || item.view.headers.any({ h => !is_harmless(h.name) }) }

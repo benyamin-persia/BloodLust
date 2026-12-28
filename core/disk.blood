@@ -1,0 +1,324 @@
+/// What the core does to files. Nothing here overwrites a file of the user's, but for one that a
+/// person has chosen to replace.
+namespace bloodlust_core
+
+/// Saved files are small. Anything bigger was not written by us. The largest is a list of downloads.
+priv const SAVED_LIMIT: u64 = 1_073_741_824
+/// How many numbers are tried behind a name that is taken.
+priv const MOST_NUMBERS: u64 = 10_000
+priv const COPY_CHUNK: u64 = 1_048_576
+
+/// The words that the veins have for the same troubles.
+pub fn trouble_of(why: std.sys.IoKind) -> Trouble {
+    let kind: TroubleKind = match why {
+        .Denied | .NotPermitted => .Denied
+        .Other { code } => if is_full(code) { .DiskFull } else if code == std.os.EROFS { .Denied } else { .Disk }
+        _ => .Disk
+    }
+    Trouble { kind, detail: why.message(), answer: .None }
+}
+
+/// No room on the disk, or none left for this user.
+priv fn is_full(code: i32) -> bool {
+    let quota: i32 = if std.os.target() is .MacOs { 69 } else { 122 }
+    code == std.os.ENOSPC || code == quota
+}
+
+pub enum SavedData {
+    Missing
+    Data(std.bytes.Bytes)
+    /// It is there and cannot be read.
+    Damaged
+}
+
+pub fn read_saved(path: str) -> SavedData needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read_regular_bounded(path, SAVED_LIMIT)
+    match move read {
+        .Ok(data) => .Data(move data)
+        .Err(e) => if e.kind is .NotFound { .Missing } else { .Damaged }
+    }
+}
+
+/// Puts a damaged file aside as `<name>.damaged-<ms>`. The answer is the new path, or nothing when
+/// the file is still in its old place. With `keep` it is copied, and stays.
+pub fn set_aside(path: str, now_ms: u64, keep: bool) -> Option<str> needs { std.sys.Fs } {
+    for step in 0..100u64 {
+        let aside = "$path.damaged-${now_ms + step}"
+        if std.sys.Fs.exists(aside) ?? true { continue }
+        return try {
+            if keep { let _ = std.sys.Fs.copy_file(path, aside)? } else { std.sys.Fs.rename(path, aside)? }
+            .Some(aside)
+        } catch { std.sys.IoError { .. } => .None }
+    }
+    .None
+}
+
+/// A new file next to the old one, brought to the disk, then renamed over it. Nobody else may read it.
+pub fn save_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        std.sys.write_text(path, text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The ledger as the lane that writes it knows it.
+pub struct Book {
+    /// The length up to the last whole line, or nothing before the first look.
+    length: Option<u64> = .None
+    lines: u64 = 0
+    /// Lines that could not be written yet.
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// A file with fewer stale lines than this is never written anew.
+priv const STALE_LINES: u64 = 1_000
+
+/// Puts lines behind the others and brings them to the disk. What cannot be written waits for the
+/// next time.
+pub fn Book.append(mut b: Book, path: str, lines: std.bytes.Bytes, live: u64) -> bool needs { std.sys.Fs } {
+    b.held.push_bytes(lines.view_of())
+    let done = try {
+        if b.length is .None { b.look(path)? }
+        let length = b.length ?? 0
+        let fd = open_private(path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // A line that was cut off, by a crash or a full disk, would spoil the one behind it.
+        std.sys.Fs.truncate(fd, length)?
+        let _ = std.sys.Fs.write_at(fd, length, b.held.view_of())?
+        std.sys.Fs.sync(fd, .Ordered)?
+        b.lines += std.bytes.count_byte(b.held.view_of(), '\n')
+        b.length = .Some(length + b.held.len())
+        b.held.clear()
+        true
+    } catch { std.sys.IoError { .. } => false }
+    // The lines are safe already. When this fails the file only stays long, or it is the new one and we
+    // do not know it, so the next time looks at it again.
+    if done && b.lines > 2 * live + STALE_LINES { b.compact(path) catch { std.sys.IoError { .. } => b.length = .None } }
+    done
+}
+
+priv fn Book.look(mut b: Book, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folded = if std.sys.Fs.exists(path)? {
+        fold_ledger(std.sys.Fs.read_regular_bounded(path, SAVED_LIMIT)?.view_of())
+    } else {
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        Folded { live: [] }
+    }
+    b.lines = folded.lines
+    b.length = .Some(folded.sound)
+}
+
+/// There may be cookies in it, so it is nobody else's to read.
+priv fn open_private(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)?
+}
+
+priv fn Book.compact(mut b: Book, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let small = compact_ledger(std.sys.Fs.read_regular_bounded(path, SAVED_LIMIT)?.view_of())
+    b.lines = std.bytes.count_byte(small.view_of(), '\n')
+    b.length = .Some(small.len())
+    std.sys.Fs.write(path, small.into_vec())?
+}
+
+/// The length of a file, or nothing when there is none.
+pub fn size_of(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let found = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if found.kind is .File { .Some(found.len) } else { .None }
+}
+
+/// What is there now. A link or a folder is no file.
+pub fn sight_of(path: str) -> Option<Sight> needs { std.sys.Fs } { (try see(path)).ok() }
+
+priv fn see(path: str) -> Sight needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = std.sys.Fs.lstat(path)?
+    if !(found.kind is .File) { fail std.sys.IoError { kind: .NotFound, path: path.clone() } }
+    Sight { length: found.len, modified: found.modified.ns, number: found.inode ^ std.hash.mix64(found.inode_hi) }
+}
+
+/// Whether our file is there, and still ours.
+pub fn is_there(own: Own) -> bool needs { std.sys.Fs } { sight_of(own.path) is .Some(seen) && own.sign.fits(seen) }
+
+pub fn drop_file(own: Own) needs { std.sys.Fs } fails { std.sys.IoError } { if is_there(own) { std.sys.Fs.remove(own.path)? } }
+
+/// Only what we have put there ourselves. With anything else in it the folder stays.
+pub fn drop_pieces(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in std.sys.Fs.list(folder)? {
+        if f.kind is .File && is_piece_name(f.name) { std.sys.Fs.remove(path_in(folder, f.name))? }
+    }
+    std.sys.Fs.remove(folder)?
+}
+
+/// What an unfinished file is called.
+pub fn part_name(name: str, ending: bool) -> str { if ending { "$name.part" } else { ".$name" } }
+
+pub fn claim_file(c: Claim) -> Claimed needs { std.sys.Fs } {
+    if !c.part.path.is_empty() {
+        if sight_of(c.part.path) is .Some(seen) && c.part.sign.fits(seen) {
+            // The next one may be shorter, and nobody would know it for ours with an old end behind it.
+            if !c.part.sign.is_empty() || seen.length == 0 { return .Old { length: seen.length } }
+            return try {
+                cut_to_nothing(c.part.path)?
+                .Old { length: 0 }
+            } catch { e => .Failed(trouble_of(e.kind)) }
+        }
+        // The rename was the last thing before the crash, and only the line about it is missing.
+        if c.whole is .Some(size) && size > 0 && size_of(path_in(c.folder, c.name)) == .Some(size) { return .Done { name: c.name.clone() } }
+    }
+    let made = try {
+        std.sys.Fs.make_dir_all(c.folder)?
+        let part = new_file(c.folder, c.name, c.ending)?
+        (part.clone(), number_of(part))
+    }
+    match move made {
+        .Ok((part, number)) => .New { part, number }
+        .Err(e) => {
+            let t = trouble_of(e.kind)
+            t.detail = "${c.folder}: ${t.detail}"
+            .Failed(move t)
+        }
+    }
+}
+
+priv fn cut_to_nothing(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.truncate(file, 0)?
+}
+
+/// Makes an empty file with a name that nobody had. Other programs name their files like this too. A
+/// stream that was thrown away may have left its pieces for a moment, and with the name goes their folder.
+priv fn new_file(folder: str, name: str, ending: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 1
+    loop {
+        let path = path_in(folder, part_name(numbered_name(name, n), ending))
+        if !std.sys.Fs.exists(pieces_folder(path))? {
+            let made = try std.sys.Fs.open(path, .CreateNew)
+            match move made {
+                .Ok(fd) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    return path
+                }
+                .Err(e) => if !(e.kind is .Exists) { fail e }
+            }
+        }
+        n += 1
+        if n > MOST_NUMBERS { fail std.sys.IoError { kind: .Exists, path } }
+    }
+}
+
+/// Gives the file its name, and answers which it was. One that is taken gets a number. The file that is
+/// there is written over only when it is still like `over`.
+pub fn place_file(part: str, folder: str, name: str, over: Option<Sight>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if over is .Some(_) && sight_of(path_in(folder, name)) == over {
+        std.sys.Fs.rename(part, path_in(folder, name))?
+        return name.clone()
+    }
+    let n: u64 = 1
+    loop {
+        let other = numbered_name(name, n)
+        let to = path_in(folder, other)
+        if to == part || move_new(part, to)? { return other }
+        // Where `a` and `A` are one file, it is in its own way.
+        if std.text.lower(to) == std.text.lower(part) && same_file(part, to)? {
+            std.sys.Fs.rename(part, to)?
+            return other
+        }
+        n += 1
+        if n > MOST_NUMBERS { fail std.sys.IoError { kind: .Exists, path: to } }
+    }
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = std.sys.Fs.stat(a)?.file_id()
+    id is .Some(_) && id == std.sys.Fs.stat(b)?.file_id()
+}
+
+/// Moves a file to a name nobody has. False when the name is taken. A hard link says so without a
+/// gap. A disk that has no links gets an empty file of that name first, which only one can make, and the
+/// rename writes over nothing but that.
+priv fn move_new(from: str, to: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))
+    match linked {
+        .Ok(_) => {
+            std.sys.Fs.remove(from)?
+            true
+        }
+        .Err(e) => {
+            if e.kind is .Exists { return false }
+            let made = try std.sys.Fs.open(to, .CreateNew)
+            match move made {
+                .Ok(fd) => std.sys.Fs.close_quiet(move fd)
+                .Err(why) => {
+                    if why.kind is .Exists { return false }
+                    fail why
+                }
+            }
+            errdefer { let _ = try std.sys.Fs.remove(to) }
+            std.sys.Fs.rename(from, to)?
+            true
+        }
+    }
+}
+
+/// Moves a file to a folder that may be on another disk, and answers its name and its number there. When
+/// it is stopped or fails, the file is where it was.
+pub fn move_file(from: str, folder: str, name: str, stopped: () -> bool from { stopped }) -> (str, u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    // On the same disk this is a rename. Whatever else went wrong, the copy will say it.
+    let quick = try place_file(from, folder, name, .None)
+    if quick is .Ok(other) { return (other.clone(), number_of(path_in(folder, other))) }
+    let before = see(from)?
+    let copy = new_file(folder, name, true)?
+    errdefer { let _ = try std.sys.Fs.remove(copy) }
+    copy_bytes(from, copy, stopped)?
+    // When somebody has written into it, the copy is not whole, and the file is not ours any more.
+    if sight_of(from) != .Some(before) { fail std.sys.IoError { kind: .WouldBlock, path: from.clone() } }
+    let other = place_file(copy, folder, name, .None)?
+    errdefer { let _ = try std.sys.Fs.remove(path_in(folder, other)) }
+    std.sys.Fs.remove(from)?
+    (other.clone(), number_of(path_in(folder, other)))
+}
+
+priv fn number_of(path: str) -> u64 needs { std.sys.Fs } { if sight_of(path) is .Some(seen) { seen.number } else { 0 } }
+
+priv fn copy_bytes(from: str, to: str, stopped: () -> bool from { stopped }) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let target = std.sys.Fs.open(to, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move target)
+    let chunk = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    let at: u64 = 0
+    loop {
+        if stopped() { fail std.sys.IoError { kind: .TimedOut, path: to.clone() } }
+        chunk.clear()
+        let n = std.sys.Fs.read_at(source, at, COPY_CHUNK, mut chunk)?
+        if n == 0 { break }
+        let _ = std.sys.Fs.write_at(target, at, chunk.view_of())?
+        at += n
+    }
+    std.sys.Fs.sync(target, .Ordered)?
+}
+
+/// Writes a piece of a stream at `at` into the file, which is where the piece before it ended, and
+/// removes the piece. After a crash the same piece comes again, and is written over itself.
+pub fn join_piece(piece: str, target: str, at: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open(piece, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let file = std.sys.Fs.open(target, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    let chunk = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    let done: u64 = 0
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(source, done, COPY_CHUNK, mut chunk)?
+        if n == 0 { break }
+        let _ = std.sys.Fs.write_at(file, at + done, chunk.view_of())?
+        done += n
+    }
+    std.sys.Fs.truncate(file, at + done)?
+    std.sys.Fs.sync(file, .Ordered)?
+    std.sys.Fs.remove(piece)?
+    at + done
+}

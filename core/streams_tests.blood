@@ -1,0 +1,110 @@
+/// Streams: many pieces that become one file.
+namespace bloodlust_core
+
+/// A stream of `pieces` pieces, and its list at `https://a.org/s.m3u8`.
+priv fn World.with_stream_of(seed: u64, pieces: u64) -> World {
+    let w = World.new(seed)
+    let list = "#EXTM3U\n"
+    for i in 0..pieces {
+        w.web.insert(piece_url(i), Served { size: 200_000 + i })
+        list.push("#EXTINF:4,\n${piece_url(i)}\n")
+    }
+    w.web.insert("https://a.org/s.m3u8", Served { size: 0, media: "application/x-mpegurl", body: "$list#EXT-X-ENDLIST\n" })
+    w.open()
+    w
+}
+
+test "nothing of a stream is left when it is said to be finished" {
+    for seed in 0..40u64 {
+        let w = World.with_stream_of(seed, 6)
+        w.send(.Offer { value: one_link("https://a.org/s.m3u8") })
+        w.until("a finished stream") { w => w.shown(1).status is .Finished }
+        assert w.wrong == ""
+        assert w.files() == ["/dl/s.ts"] && w.folders.len() == 0
+        assert w.length_at("/dl/s.ts") == .Some(6 * 200_000 + 15)
+    }
+}
+
+const S: str = "https://a.org/s.m3u8"
+
+test "a stream whose link becomes one of a file is that file" {
+    for seed in 0..60u64 {
+        let w = World.with_stream_of(seed, 6)
+        w.web.insert(X.clone(), Served { size: 3_000_000 })
+        w.send(.Offer { value: one_link(S) })
+        if seed % 2 == 0 { w.until("a piece") { w => w.any_file(".pieces/") } } else { w.until("the list") { w => w.calls.len() > 0 } }
+        w.send(.EditDownload { id: 1, change: .Url(X.clone()) })
+        w.rest()
+        w.send(.Restart { ids: [1] })
+        w.end_well()
+        assert w.wrong == ""
+        assert w.shown(1).kind is .File && w.shown(1).done == 3_000_000 && w.folders.len() == 0
+    }
+}
+
+test "a file whose link becomes one of a stream is that stream" {
+    for seed in 0..40u64 {
+        let w = World.with_stream_of(seed, 3)
+        w.web.insert(X.clone(), Served { size: 3_000_000 })
+        w.send(.Offer { value: one_link(X) })
+        if seed % 2 == 0 { w.until_here(1, 1) } else { w.rest() }
+        w.send(.EditDownload { id: 1, change: .Url(S.clone()) })
+        w.send(.Restart { ids: [1] })
+        w.rest()
+        assert w.wrong == ""
+        assert w.shown(1).kind is .Stream && w.shown(1).status is .Finished && w.shown(1).done == 600_003
+    }
+}
+
+test "the pieces of a stream that moves do not stay behind" {
+    for seed in 0..40u64 {
+        let w = World.with_stream_of(seed, 6)
+        w.send(.Offer { value: one_link(S) })
+        w.until("some pieces") { w => w.files().count({ p => p.contains(".pieces/") }) > 2 }
+        w.send(.Pause { ids: [1] })
+        w.rest()
+        w.send(.EditDownload { id: 1, change: .Folder(w.path("/other")) })
+        w.rest()
+        assert !w.any_file("/dl/") && w.folders.len() == 0
+        w.end_well()
+        assert w.wrong == ""
+        assert w.files() == ["/other/s.ts"]
+    }
+}
+
+test "a stream goes on behind the last piece that is in the file" {
+    for seed in 0..60u64 {
+        let w = World.with_stream_of(seed, 12)
+        w.send(.Offer { value: one_link(S) })
+        w.until_here(1, 400_000)
+        if seed % 3 == 0 { w.crash() } else if seed % 3 == 1 { w.quit() } else { w.send(.Pause { ids: [1] }) }
+        if seed % 3 == 1 { w.open() }
+        assert w.shown(1).done >= 400_000 || seed % 3 == 0
+        w.end_well()
+        assert w.wrong == ""
+    }
+}
+
+test "a stream whose unfinished file is gone fails, and then starts over" {
+    for seed in 0..40u64 {
+        let w = World.with_stream_of(seed, 12)
+        w.send(.Offer { value: one_link(S) })
+        w.until_here(1, 400_000)
+        w.lose("/dl/s.ts.part")
+        w.rest()
+        w.end_well()
+        assert w.wrong == ""
+    }
+}
+
+test "a new stream does not get the pieces folder that a crash has left behind" {
+    for seed in 0..20u64 {
+        let w = World.with_stream_of(seed, 6)
+        w.folders.insert(w.path("/dl/s.ts.pieces"))
+        w.put("/dl/s.ts.pieces/000000", 7)
+        w.send(.Offer { value: one_link(S) })
+        w.end_well()
+        assert w.wrong == ""
+        assert w.length_at("/dl/s.ts.pieces/000000") == .Some(7)
+    }
+}

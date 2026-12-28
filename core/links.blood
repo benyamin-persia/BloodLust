@@ -1,0 +1,169 @@
+/// Links in whatever a person pastes: one per line, a sentence, a piece of a web page.
+namespace bloodlust_core
+
+/// An address that can be asked, in its proper form, and the login that was written into it.
+@derive(std.Eq, std.Show)
+pub struct Address {
+    pub url: str
+    pub user: str
+    pub password: str
+}
+
+/// Reads one address. One without a scheme gets `https`. Nothing when it is not for the web.
+pub fn read_address(text: str) -> Option<Address> {
+    let whole = if find_text(text, "://", 0) is .Some(_) { text.trim().clone() } else { "https://${text.trim()}" }
+    let u = std.url.parse(whole) catch { std.Malformed { .. } => return .None }
+    if (u.scheme != "http" && u.scheme != "https") || u.host.is_empty() { return .None }
+    let (user, password) = (unescaped(u.username().to_owned()), unescaped(u.password().to_owned()))
+    let url = u.href()
+    // What comes after `#` is for the browser, and the login goes into a header.
+    url = url[0..std.text.find_byte_in(url, 0, url.len(), '#')].clone()
+    let start = u.scheme.len() + 3
+    let path = std.text.find_byte_in(url, start, url.len(), '/')
+    let login = std.text.find_byte_in(url, start, path, '@')
+    if login < path { url = "${url[0..start]}${url[login + 1..]}" }
+    .Some(Address { url, user, password })
+}
+
+/// So many links of one text are read at most, also those that come twice: a few letters can stand
+/// for thousands, and a person waits for the answer.
+priv const MOST_READ: u64 = 10_000
+
+/// The first `MOST_LINKS` links of a text.
+pub struct Links {
+    pub found: Vec<Address> = []
+    pub left_out: u64 = 0
+    seen: Set<str> = Set.new()
+    read: u64 = 0
+    /// The text goes on, and nobody has read it.
+    cut: bool = false
+}
+
+priv fn Links.add(mut l: Links, move a: Address) {
+    l.read += 1
+    if l.seen.contains(a.url) { return }
+    l.seen.insert(a.url.clone())
+    if l.found.len() < MOST_LINKS { l.found.push(move a) } else { l.left_out += 1 }
+}
+
+/// Every link in `text` once, in the order in which they come. Patterns are spelled out. A line that
+/// is `known` is one address, whatever is in it: no person has written it.
+pub fn find_links(text: str, known: str -> Option<Address> from { known }) -> Links {
+    let out = Links {}
+    for line in text.split("\n") {
+        if known(line.trim()) is .Some(a) {
+            out.add(a)
+            continue
+        }
+        for word in words_of(line) {
+            for one in cut_links(word) {
+                for link in spell_out(one) {
+                    if out.read >= MOST_READ {
+                        out.cut = true
+                        return out
+                    }
+                    if read_address(link) is .Some(a) { out.add(a) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a person hears of links that were too many, or nothing.
+pub fn Links.left_out_words(l: Links) -> str {
+    if l.cut { return "Only the beginning of this text was read. BloodLust takes 2,000 links at a time." }
+    match l.left_out {
+        0 => ""
+        1 => "1 link was left out. BloodLust takes 2,000 at a time."
+        n => "$n links were left out. BloodLust takes 2,000 at a time."
+    }
+}
+
+/// What stands between spaces, quotes and angle brackets, none of which can be in a link.
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && !ends_word(text.byte(i)) { continue }
+        if i > start { out.push(text[start..i].clone()) }
+        start = i + 1
+    }
+    out
+}
+
+priv fn ends_word(c: u8) -> bool { c <= ' ' || c == '"' || c == '<' || c == '>' || c == '`' || c == '|' || c == '\\' }
+
+/// The links in one word: `[https://a.org](https://a.org)` has two, and so has `https://a.org,https://b.org`.
+priv fn cut_links(word: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(word)
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while next_scheme(low, at) is .Some(i) {
+        // One inside of another link belongs to that one.
+        if starts.is_empty() || parts_links(low.byte(i - 1)) { starts.push(i) }
+        at = i + 4
+    }
+    if starts.is_empty() {
+        let bare = trimmed_link(std.text.trim_matches(word, "([{'*_").clone())
+        return if is_bare_link(bare) { [bare] } else { [] }
+    }
+    let out: Vec<str> = []
+    for i in 0..starts.len() {
+        let end = if i + 1 < starts.len() { starts[i + 1] - 1 } else { word.len() }
+        out.push(trimmed_link(word[starts[i]..end].clone()))
+    }
+    out
+}
+
+priv fn parts_links(c: u8) -> bool { c == ',' || c == ';' || c == '(' || c == ')' || c == '[' || c == ']' || c == '\'' }
+
+priv fn next_scheme(low: str, from: u64) -> Option<u64> {
+    let i = find_text(low, "http", from)
+    while i is .Some(at) {
+        let rest = low[at + 4..]
+        if rest.starts_with("://") || rest.starts_with("s://") { return .Some(at) }
+        i = find_text(low, "http", at + 4)
+    }
+    .None
+}
+
+/// Without what belongs to the sentence around it: a full stop, or a bracket that was opened before
+/// the link.
+priv fn trimmed_link(link: str) -> str {
+    let end = link.len()
+    // How many more are closed than opened, up to `end`.
+    let round = count_of(link, ')') - count_of(link, '(')
+    let square = count_of(link, ']') - count_of(link, '[')
+    let curly = count_of(link, '}') - count_of(link, '{')
+    while end > 0 {
+        match link.byte(end - 1) {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' => {}
+            '(' => round += 1
+            '[' => square += 1
+            '{' => curly += 1
+            ')' => if round > 0 { round -= 1 } else { break }
+            ']' => if square > 0 { square -= 1 } else { break }
+            '}' => if curly > 0 { curly -= 1 } else { break }
+            _ => break
+        }
+        end -= 1
+    }
+    link[0..end].clone()
+}
+
+priv fn count_of(text: str, c: u8) -> i64 { std.bytes.count_byte(text, c).to_i64() }
+
+/// `example.org/file.zip`, but not `and/or`, `e.g.` or a path on this computer.
+priv fn is_bare_link(word: str) -> bool {
+    let slash = std.text.find_byte_in(word, 0, word.len(), '/')
+    if slash == word.len() || word.contains("@") { return false }
+    let host = word[0..slash].clone()
+    let labels = host.split(":")[0].split(".")
+    if labels.len() < 2 || labels.any({ l => l.is_empty() || !is_made_of(l, { c => is_host_byte(c) }) }) { return false }
+    let top = labels[labels.len() - 1]
+    if top.len() < 2 || !is_made_of(top, { c => c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }) { return false }
+    !ending_of_url("https://$word").is_empty() && slash + 1 < word.len()
+}
+
+priv fn is_host_byte(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' }

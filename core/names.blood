@@ -1,0 +1,273 @@
+/// What a file is called: names that are safe on Linux, macOS and Windows, whatever a server says.
+namespace bloodlust_core
+
+/// File systems allow 255 bytes. The rest is for ".pieces" behind it.
+priv const NAME_BYTES: u64 = 240
+/// An ending longer than this is no ending.
+priv const ENDING_BYTES: u64 = 16
+
+/// Slashes, controls, what Windows refuses, and marks that turn the reading direction around to
+/// hide an ending.
+priv fn is_unsafe(c: u32) -> bool {
+    if c < ' ' || (c >= 127 && c < 160) { return true }
+    if c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*' { return true }
+    (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0x200e || c == 0x200f || c == 0x061c
+        || c == 0x2028 || c == 0x2029 || c == 0xfeff
+}
+
+/// Windows keeps these names for devices, also with an ending behind them.
+priv fn is_reserved(name: str) -> bool {
+    let stem = std.text.upper(name.split(".")[0]).trim()
+    if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" { return true }
+    if !stem.starts_with("COM") && !stem.starts_with("LPT") { return false }
+    let digit = stem[3..]
+    digit == "\u{b9}" || digit == "\u{b2}" || digit == "\u{b3}" || (digit.len() == 1 && digit.byte(0) >= '0' && digit.byte(0) <= '9')
+}
+
+/// The longest start of `text` with at most `bytes`. An accent stays with its letter, and an emoji
+/// made of several stays whole.
+priv fn clip(text: str, bytes: u64) -> str {
+    if text.len() <= bytes { return text.clone() }
+    let end: u64 = 0
+    while end < text.len() {
+        let next = std.text.next_grapheme(text, end)
+        if next > bytes { break }
+        end = next
+    }
+    text[0..end].clone()
+}
+
+priv fn trim_ends(text: str) -> str { std.text.trim_matches(text, ". ").trim() }
+
+/// The last dot of `name`, when there may be an ending behind it.
+priv fn ending_dot(name: str) -> Option<u64> {
+    let dot = name.rfind(".") catch { NotFound => return .None }
+    let ending = name[dot + 1..]
+    let good = is_made_of(ending, { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' })
+    if dot == 0 || ending.is_empty() || ending.len() > ENDING_BYTES || !good { .None } else { .Some(dot) }
+}
+
+/// Where the ending of `name` starts, with its dot: that of "a.zip", "a.tar.gz", "a.zip.001". The
+/// length of the name when it has none, as "Report v1.5" and "The.Crypt.2023".
+pub fn ending_at(name: str) -> u64 {
+    let dot = ending_dot(name) ?? return name.len()
+    if is_made_of(name[dot + 1..], { b => std.text.is_ascii_digit(b) }) {
+        // Up to three digits are one behind another ending, and just three are the part of something.
+        let before = ending_dot(name[0..dot])
+        let behind = before is .Some(b) && !is_made_of(name[b + 1..dot], { b => std.text.is_ascii_digit(b) })
+        let digits = name.len() - dot - 1
+        if digits > 3 || (digits < 3 && !behind) { return name.len() }
+        if behind { dot = before ?? dot }
+    }
+    let tar = dot > 4 && name.is_char_boundary(dot - 4) && std.text.eq_ignore_ascii_case(name[dot - 4..dot], ".tar")
+    if tar { dot - 4 } else { dot }
+}
+
+/// `stem` with as much of it as leaves room for `rest`, which is all of the ending and more.
+priv fn fitted(stem: str, rest: str) -> str {
+    let room = NAME_BYTES - std.num.min(rest.len(), NAME_BYTES)
+    "${trim_ends(clip(stem, room))}$rest"
+}
+
+/// `text` as the name of a file. The ending is kept when the rest is too long.
+pub fn clean_name(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        // Far more than any name has.
+        if out.len() > 8 * NAME_BYTES { break }
+        if is_unsafe(c) { out.push("_") } else { std.text.push_scalar(mut out, c) }
+    }
+    let name = trim_ends(out)
+    if is_reserved(name) { name = "_$name" }
+    if name.len() > NAME_BYTES {
+        let dot = ending_at(name)
+        name = trim_ends(fitted(name[0..dot], name[dot..]))
+        // The cut can uncover a name of Windows.
+        if is_reserved(name) { name = "_$name" }
+    }
+    if name.is_empty() { "download" } else { name }
+}
+
+/// `name` for the first file, "name (2).zip" for the second with that name.
+pub fn numbered_name(name: str, n: u64) -> str {
+    if n < 2 { return name.clone() }
+    let dot = ending_at(name)
+    fitted(name[0..dot], " ($n)${name[dot..]}")
+}
+
+/// What `name` ends with, in lower case and without a dot, or empty.
+pub fn ending_of(name: str) -> str {
+    let dot = ending_at(name)
+    if dot == name.len() { "" } else { std.text.ascii_lower_str(name[dot + 1..].clone()) }
+}
+
+/// The name in a `Content-Disposition`, or empty.
+pub fn disposed_name(header: str) -> str {
+    let plain = ""
+    let wide = ""
+    let at: u64 = std.text.find_byte_in(header, 0, header.len(), ';')
+    while at < header.len() {
+        let (key, value, next) = next_parameter(header, at + 1)
+        match key {
+            "filename" => if plain.is_empty() { plain = value }
+            "filename*" => if wide.is_empty() { wide = read_extended(value) }
+            _ => {}
+        }
+        at = next
+    }
+    if !wide.is_empty() { return last_step(wide) }
+    last_step(mended(plain))
+}
+
+/// One `key=value` from `from` on, and where the `;` after it is.
+priv fn next_parameter(header: str, from: u64) -> (str, str, u64) {
+    let end = header.len()
+    let equals = std.text.find_byte_in(header, from, end, '=')
+    let close = std.text.find_byte_in(header, from, end, ';')
+    if equals >= close { return ("", "", close) }
+    let key = std.text.ascii_lower_str(header[from..equals].trim())
+    let start = std.text.skip_bytes(header, equals + 1, { b => b == ' ' || b == '\t' })
+    if start == end || header.byte(start) != '"' { return (key, header[start..std.num.max(start, close)].trim(), close) }
+    let value = std.bytes.Bytes.new()
+    let i = start + 1
+    while i < end && header.byte(i) != '"' {
+        // A backslash says that the next one is meant as it is.
+        if header.byte(i) == '\\' && i + 1 < end { i += 1 }
+        value.push_byte(header.byte(i))
+        i += 1
+    }
+    (key, value.to_str() ?? "", std.text.find_byte_in(header, std.num.min(i + 1, end), end, ';'))
+}
+
+/// `UTF-8'en'a%20b.zip`, as RFC 8187 has it.
+priv fn read_extended(value: str) -> str {
+    let parts = std.text.splitn(value, "'", 3)
+    if parts.len() != 3 { return "" }
+    let bytes = percent_bytes(parts[2])
+    match std.text.ascii_lower_str(parts[0]) {
+        "utf-8" => bytes.to_str() ?? ""
+        "iso-8859-1" => std.text.from_windows_1252(bytes)
+        _ => ""
+    }
+}
+
+/// The bytes that `%41` and the like stand for. What is no such thing stays.
+priv fn percent_bytes(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let high: Option<u8> = if text.byte(i) == '%' && i + 2 < text.len() { std.enc.hex_nibble(text.byte(i + 1)) } else { .None }
+        let low: Option<u8> = if high is .Some(_) { std.enc.hex_nibble(text.byte(i + 2)) } else { .None }
+        if high is .Some(h) && low is .Some(l) {
+            out.push_byte((h << 4) | l)
+            i += 3
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    out
+}
+
+/// `text` with its percent signs read, when that gives text.
+pub fn unescaped(text: str) -> str { percent_bytes(text).to_str() ?? text.clone() }
+
+/// UTF-8 that somebody took for Latin-1 is put right: "Ã¤" is "ä".
+priv fn mended(text: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() {
+        if c > 255 { return unescaped(text) }
+        bytes.push_byte(c.to_u8())
+    }
+    unescaped(bytes.to_str() ?? text.clone())
+}
+
+/// What comes after the last slash of either kind.
+priv fn last_step(path: str) -> str {
+    let slash = path.rfind("/") catch { NotFound => std.u64.MAX }
+    let back = path.rfind("\\") catch { NotFound => std.u64.MAX }
+    let at = std.num.max(slash.wrapping_add(1), back.wrapping_add(1))
+    path[at..].trim()
+}
+
+/// Scripts answer with something else than what they are.
+priv fn is_script(ending: str) -> bool {
+    ["php", "asp", "aspx", "jsp", "cgi", "do", "ashx", "cfm"].any { e => e == ending }
+}
+
+/// Media types and the endings of their files.
+priv const ENDINGS: [(str, str); 35] = [
+    ("application/zip", "zip"), ("application/x-zip-compressed", "zip"), ("application/x-7z-compressed", "7z"),
+    ("application/vnd.rar", "rar"), ("application/x-rar-compressed", "rar"), ("application/gzip", "gz"),
+    ("application/x-xz", "xz"), ("application/zstd", "zst"), ("application/x-tar", "tar"), ("application/pdf", "pdf"),
+    ("application/epub+zip", "epub"), ("application/json", "json"), ("application/x-iso9660-image", "iso"),
+    ("application/x-msdownload", "exe"), ("application/vnd.microsoft.portable-executable", "exe"), ("application/x-msi", "msi"),
+    ("application/vnd.android.package-archive", "apk"), ("application/x-apple-diskimage", "dmg"),
+    ("application/vnd.debian.binary-package", "deb"), ("audio/mpeg", "mp3"), ("audio/mp4", "m4a"), ("audio/flac", "flac"),
+    ("audio/ogg", "ogg"), ("audio/wav", "wav"), ("video/mp4", "mp4"), ("video/webm", "webm"), ("video/x-matroska", "mkv"),
+    ("video/quicktime", "mov"), ("image/jpeg", "jpg"), ("image/png", "png"), ("image/gif", "gif"), ("image/webp", "webp"),
+    ("image/svg+xml", "svg"), ("text/plain", "txt"), ("text/html", "html"),
+]
+
+/// The type alone, in lower case, without what follows it.
+pub fn media_of(header: str) -> str { std.text.ascii_lower_str(header.split(";")[0].trim()) }
+
+priv fn ending_for(media: str) -> str {
+    let kind = media_of(media)
+    for e in ENDINGS { if e.0 == kind { return e.1.clone() } }
+    ""
+}
+
+/// What says how a file is called.
+pub struct NameHints {
+    /// The headers of the server, or empty.
+    pub disposition: str = ""
+    pub media: str = ""
+    /// By whoever gave the link.
+    pub given: str = ""
+    /// Where the redirects have led.
+    pub url: str
+}
+
+/// What an answer says when `asked` was the address.
+pub fn NameHints.of(a: Answer, asked: str, given: str) -> NameHints {
+    NameHints { disposition: a.disposition.clone(), media: a.media.clone(), given: given.clone(), url: if a.url.is_empty() { asked.clone() } else { a.url.clone() } }
+}
+
+/// The name of a file. The server knows best, then who gave the link, then the address.
+pub fn file_name(hints: NameHints) -> str {
+    let (given, media) = (hints.given.clone(), hints.media.clone())
+    let named = disposed_name(hints.disposition)
+    if !named.is_empty() { return clean_name(with_ending(named, media)) }
+    if !given.trim().is_empty() { return clean_name(with_ending(given.trim(), media)) }
+    let address = std.url.parse(hints.url) catch { std.Malformed { .. } => return clean_name(with_ending("download", media)) }
+    let step = last_step(unescaped(address.path))
+    let usual = ending_for(media)
+    // The end of a host is no ending: "example.org" is a page.
+    if step.is_empty() { return clean_name(if usual.is_empty() { address.host.clone() } else { "${address.host}.$usual" }) }
+    if !usual.is_empty() && usual != "html" && is_script(ending_of(step)) {
+        return clean_name("${step[0..ending_at(step)]}.$usual")
+    }
+    clean_name(with_ending(step, media))
+}
+
+/// The ending that the file at an address has by its name.
+pub fn ending_of_url(url: str) -> str { ending_of(file_name(NameHints { url: url.clone() })) }
+
+priv fn with_ending(name: str, media: str) -> str {
+    let usual = ending_for(media)
+    let has_one = ending_at(name) < name.len() && !(is_telling(media) && is_word(ending_of(name)))
+    if has_one || usual.is_empty() { name.clone() } else { "$name.$usual" }
+}
+
+/// A type that says what the file is. A zip or a text has many endings that we have never heard of.
+priv fn is_telling(media: str) -> bool {
+    let kind = media_of(media)
+    kind.starts_with("audio/") || kind.starts_with("video/") || kind.starts_with("image/") || kind == "application/pdf" || kind == "application/epub+zip"
+}
+
+/// Only looks like an ending, as the last word of "The.Last.Bite".
+priv fn is_word(ending: str) -> bool {
+    let first = ending.split(".")[0].clone()
+    !is_usual_ending(first) && !is_made_of(first, { b => std.text.is_ascii_digit(b) })
+}

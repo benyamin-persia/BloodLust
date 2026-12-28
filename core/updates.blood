@@ -1,0 +1,80 @@
+/// Whether there is a newer version. The core only says so: a person gets it from the page.
+namespace bloodlust_core
+
+priv const RELEASES: str = "https://api.github.com/repos/yappologistic/BloodLust/releases/latest"
+priv const NOTES_LIMIT: u64 = 1_048_576
+
+pub fn Engine.check_update(mut e: Engine) {
+    if e.update.state is .Checking { return }
+    e.update.state = .Checking
+    e.dirty.update = true
+    e.realm.asked_update = e.now.ms
+    e.saving_realm.wanted = true
+    let request = Request {
+        url: RELEASES, headers: [Header { name: "Accept", value: "application/vnd.github+json" }], user_agent: e.settings.network.user_agent.clone(),
+        referrer: "", user: "", password: "", same_as: "",
+    }
+    e.ask(.Update, .Text { request, limit: NOTES_LIMIT })
+}
+
+pub fn Engine.update_answered(mut e: Engine, move reply: HostReply) {
+    e.dirty.update = true
+    let now = e.hello.app_version.clone()
+    match move reply {
+        .Text { body, .. } => e.update = read_release(body, now)
+        .Failed(trouble) => {
+            let none_yet = trouble.answer is .Some(a) && a.status == 404
+            let (fault, _) = judge(trouble, false)
+            // Without a release there is nothing newer.
+            e.update = if none_yet { no_update(.Newest, "") } else { no_update(.Failed, "${fault.title}. ${fault.hint}") }
+        }
+        _ => e.update = no_update(.Failed, "")
+    }
+}
+
+priv fn no_update(state: UpdateState, problem: str) -> Update {
+    Update { state, version: "", notes: "", page: "", problem: problem.clone() }
+}
+
+pub fn read_release(body: str, now: str) -> Update {
+    let odd = "The list of versions cannot be read. Try again later."
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => return no_update(.Failed, odd) }
+    let root = doc.root()
+    let version = plain_line(str_at(root, "tag_name") ?? "")
+    if version.starts_with("v") { version = version[1..].clone() }
+    let page = str_at(root, "html_url") ?? ""
+    let .Some(newer) = is_newer(version, now) else { return no_update(.Failed, odd) }
+    if !page.starts_with("https://github.com/") { return no_update(.Failed, odd) }
+    if !newer { return no_update(.Newest, "") }
+    Update { state: .Available, version, notes: str_at(root, "body") ?? "", page, problem: "" }
+}
+
+/// Whether version `a` came after `b`. Nothing when one of them is no version.
+pub fn is_newer(a: str, b: str) -> Option<bool> {
+    let (x, y) = (read_version(a)?, read_version(b)?)
+    for i in 0..3u64 { if x.0[i] != y.0[i] { return .Some(x.0[i] > y.0[i]) } }
+    // 1.0.0-beta comes before 1.0.0.
+    .Some(if x.1.is_empty() || y.1.is_empty() { x.1.is_empty() && !y.1.is_empty() } else { is_later_trial(x.1, y.1) })
+}
+
+/// Of `beta.10` and `beta.9`, as semver.org has it.
+priv fn is_later_trial(a: str, b: str) -> bool {
+    let (x, y) = (a.split("."), b.split("."))
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x[i] == y[i] { continue }
+        let (m, n) = ((try std.num.parse_u64(x[i])).ok(), (try std.num.parse_u64(y[i])).ok())
+        if m is .Some(m) && n is .Some(n) { return m > n }
+        // A number comes before a word.
+        return if m is .None && n is .None { x[i] > y[i] } else { m is .None }
+    }
+    x.len() > y.len()
+}
+
+priv fn read_version(text: str) -> Option<([u64; 3], str)> {
+    let parts = std.text.splitn(text.split("+")[0], "-", 2)
+    let numbers = parts[0].split(".")
+    if numbers.len() != 3 { return .None }
+    let out: [u64; 3] = [0; 3]
+    for i in 0..3u64 { out[i] = std.num.parse_u64(numbers[i]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None } }
+    .Some((out, if parts.len() == 2 { parts[1].clone() } else { "" }))
+}

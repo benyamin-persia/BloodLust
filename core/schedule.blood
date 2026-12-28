@@ -1,0 +1,48 @@
+/// When a queue starts and stops by itself, in local time.
+namespace bloodlust_core
+
+priv const MINUTE: i64 = 60_000
+priv const DAY: i64 = 86_400_000
+
+/// From one start to its stop, as dates. Without `until` it is for the day on which it starts.
+@derive(std.Eq, std.Show, Copy)
+pub struct Window {
+    pub start: i64
+    pub until: i64
+    /// Whether it stops by itself.
+    pub stops: bool
+}
+
+/// `offset` is how many minutes the local time is ahead of UTC.
+priv fn window_on(s: Schedule, day: i64, offset: i32) -> Option<Window> {
+    // The first of 1970 was a Thursday.
+    if !s.days[((day % 7 + 10) % 7).to_u64()] { return .None }
+    let midnight = day * DAY - offset.to_i64() * MINUTE
+    let start = midnight + s.from.to_i64() * MINUTE
+    let .Some(until) = s.until else { return .Some(Window { start, until: midnight + DAY, stops: false }) }
+    // An end before the start is on the next day, and so is one at the same time.
+    let end = midnight + until.to_i64() * MINUTE + if until <= s.from { DAY } else { 0i64 }
+    .Some(Window { start, until: end, stops: true })
+}
+
+/// Whether both are the start of the same day's window. They differ when the local time has changed
+/// since, for summer or for another place.
+pub fn is_same_start(a: i64, b: i64) -> bool { (a - b).abs() < DAY / 2 }
+
+priv fn day_of(now: i64, offset: i32) -> i64 { (now + offset.to_i64() * MINUTE) / DAY }
+
+/// The window that is open now. It may have started yesterday.
+pub fn window_now(s: Schedule, now: i64, offset: i32) -> Option<Window> {
+    if !s.on { return .None }
+    let today = day_of(now, offset)
+    for day in [today, today - 1] { if window_on(s, day, offset) is .Some(w) && w.start <= now && now < w.until { return .Some(w) } }
+    .None
+}
+
+/// The next start after `now`.
+pub fn next_start(s: Schedule, now: i64, offset: i32) -> Option<i64> {
+    if !s.on { return .None }
+    let today = day_of(now, offset)
+    for i in 0..8i64 { if window_on(s, today + i, offset) is .Some(w) && w.start > now { return .Some(w.start) } }
+    .None
+}

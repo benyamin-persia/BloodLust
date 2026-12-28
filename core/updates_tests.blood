@@ -1,0 +1,64 @@
+namespace bloodlust_core
+
+const PAGE_OF_IT: str = "https://github.com/a/b/releases/tag/v1.2.0"
+
+priv fn release(tag: str, page: str) -> str { "{\"tag_name\":\"$tag\",\"html_url\":\"$page\",\"body\":\"What is new\\nin it\",\"assets\":[{\"size\":1}]}" }
+
+test "versions are compared as numbers" {
+    let order: [str; 11] = ["0.9.9", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta.2", "1.0.0-beta.10", "1.0.0-rc.1", "1.0.0", "1.0.1", "1.2.0", "1.10.0"]
+    for i in 0..11u64 { for j in 0..11u64 { assert is_newer(order[i], order[j]) == .Some(i > j) } }
+    assert is_newer("1.0.0+linux", "1.0.0") == .Some(false)
+    for odd in ["", "1", "1.0", "1.0.0.0", "a.b.c", "1.0.-1", "1.0.99999999999999999999"] { assert is_newer(odd, "1.0.0") is .None && is_newer("1.0.0", odd) is .None }
+}
+
+test "a newer release is offered with its page, an older one is not" {
+    assert read_release(release("v1.2.0", PAGE_OF_IT), "1.1.9") == Update { state: .Available, version: "1.2.0", notes: "What is new\nin it", page: PAGE_OF_IT, problem: "" }
+    for now in ["1.2.0", "2.0.0"] { assert read_release(release("v1.2.0", PAGE_OF_IT), now).state is .Newest }
+}
+
+test "whatever else the server says is a failure, and offers no page" {
+    for body in ["", "[]", "{}", "<html>", release("nightly", PAGE_OF_IT), release("v9.0.0", "https://example.org/v9.0.0"), release("v9.0.0", "http://github.com/a"), release("v9.0.0", "")] {
+        let u = read_release(body, "1.0.0")
+        assert u.state is .Failed && u.page == "" && u.problem.len() > 0
+    }
+}
+
+priv const A_DAY: i64 = 86_400_000
+
+priv fn World.check_updates(mut w: World, on: bool) {
+    let s = w.window.settings[0].clone()
+    s.system.check_updates = on
+    w.send(.SetSettings { value: s })
+}
+
+/// The window is there for so long, and does what it is asked for.
+priv fn World.live_for(mut w: World, ms: i64) {
+    let until = w.now.ms + ms
+    while w.now.ms < until && w.wrong.is_empty() { if !w.step() { w.pass(3_600 * SECOND) } }
+}
+
+test "it looks for a newer version once a day, also when it is started anew or gets no answer" {
+    for refuses in [0u16, 503] {
+        let w = World.with(2, Served { size: 1, refuses })
+        w.web.insert("https://api.github.com/repos/yappologistic/BloodLust/releases/latest", Served { size: 0, refuses, body: "{}" })
+        w.check_updates(true)
+        for _ in 0..12u64 {
+            w.live_for(A_DAY / 4 - 60_000)
+            w.quit()
+            w.open()
+            w.live_for(60_000)
+        }
+        assert w.wrong == "" && w.texts.len() >= 3 && w.texts.len() <= 4
+        for i in 1..w.texts.len() { assert w.texts[i] - w.texts[i - 1] >= A_DAY && w.texts[i] - w.texts[i - 1] < A_DAY + 120_000 }
+    }
+}
+
+test "switched off, it never looks for a newer version by itself" {
+    let w = World.with(2, Served { size: 1 })
+    w.check_updates(false)
+    w.live_for(5 * A_DAY)
+    w.quit()
+    w.open()
+    w.live_for(5 * A_DAY)
+    assert w.texts.is_empty() && w.wrong == ""
+}

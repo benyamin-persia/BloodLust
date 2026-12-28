@@ -1,0 +1,168 @@
+/// Work that takes a while, on threads of its own: the core never waits for a disk.
+namespace bloodlust_core
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SavedFile {
+    Settings
+    Realm
+}
+
+pub fn SavedFile.path(f: SavedFile, data_dir: str) -> str {
+    path_in(data_dir, if f is .Settings { "settings.json" } else { "realm.json" })
+}
+
+pub fn ledger_path(data_dir: str) -> str { path_in(data_dir, "ledger.log") }
+
+pub enum Job {
+    /// Puts these lines behind the others. `live` is how many downloads there are now, which says
+    /// how many lines are stale.
+    Append { path: str, lines: std.bytes.Bytes, live: u64 }
+    Save { file: SavedFile, path: str, text: str }
+    /// Looks for the unfinished file of a download, or makes a new one with a name that nobody has.
+    Claim { id: u64, claim: Claim }
+    /// Gives a file that is done its name.
+    Place { id: u64, part: str, folder: str, name: str, over: Option<Sight> }
+    /// Which of these files are there.
+    Look { files: Vec<(u64, str)>, why: LookWhy }
+    /// An unfinished file that nobody wants. No report.
+    Drop { own: Own }
+    /// The pieces of a stream, and their folder. No report.
+    DropPieces { path: str }
+    /// Moves a file to another folder, which may be on another disk.
+    Move { id: u64, own: Own, folder: str, name: str }
+    /// Puts a piece of a stream behind the others.
+    Join { id: u64, piece: str, target: str, at: u64 }
+    Digest { id: u64, work: u64, path: str, algorithm: Algorithm }
+}
+
+pub struct Claim {
+    pub folder: str
+    pub name: str
+    /// The file it has already, or none.
+    pub part: Own
+    /// Whether an unfinished file ends in `.part`. It gets a dot in front otherwise.
+    pub ending: bool
+    /// The size, when every byte is there. The file may have got its name just before the end.
+    pub whole: Option<u64>
+}
+
+/// Whether an answer comes when it is done.
+pub fn Job.reports(job: Job) -> bool { !(job is .Drop { .. } || job is .DropPieces { .. }) }
+
+@derive(std.Eq, std.Show)
+pub enum LookWhy {
+    /// The files of finished downloads.
+    Finished
+    /// The names of what is about to be added.
+    Draft
+    /// This one shall go to the trash.
+    Trash(Own)
+    /// This download is started over, and has had this file.
+    Over { id: u64, own: Own }
+}
+
+pub enum Report {
+    Appended { ok: bool }
+    Saved { file: SavedFile, ok: bool }
+    Claimed { id: u64, end: Claimed }
+    Placed { id: u64, end: Result<str, Trouble> }
+    /// Nothing for one that is not there.
+    Looked { files: Vec<(u64, str, Option<Sight>)>, why: LookWhy }
+    /// Its name in the new place, and its number there. Nothing when it was not ours.
+    Moved { id: u64, end: Option<Result<(str, u64), Trouble>> }
+    /// The length of the file with the piece.
+    Joined { id: u64, end: Result<u64, Trouble> }
+    /// How far the checksum of `id` is.
+    Digesting { id: u64, work: u64, read: u64 }
+    /// Nothing when it was stopped.
+    Digested { id: u64, work: u64, end: Option<Result<str, Trouble>> }
+}
+
+@derive(std.Eq, std.Show)
+pub enum Claimed {
+    /// What it had is there, and this long.
+    Old { length: u64 }
+    /// This file is new and empty.
+    New { part: str, number: u64 }
+    /// It is finished already, under this name.
+    Done { name: str }
+    Failed(Trouble)
+}
+
+// The `id` of a claim, a place, a join and a move is a number of its own, and not that of a download:
+// a report may come when the run that wanted it is over.
+
+/// Tells the job a lane works on that nobody waits for it any more.
+pub struct Stops {
+    work: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+}
+
+/// The way out ends all of them.
+pub const STOP_ALL: u64 = std.u64.MAX
+
+/// Nothing takes back that all have to stop.
+pub fn Stops.set(s: Stops, work: u64) { if s.work.load(.Acquire) != STOP_ALL { s.work.store(work, .Release) } }
+
+pub fn Stops.wants(s: Stops, work: u64) -> bool {
+    let now = s.work.load(.Acquire)
+    now == work || now == STOP_ALL
+}
+
+/// How often the digest says how far it is.
+priv const DIGEST_STEP: u64 = 150_000_000
+
+/// Does jobs until the lane is closed.
+pub fn work_lane(jobs: std.sync.Channel<Job>, to: std.sync.Sink<Input>, stops: Stops) needs { std.sys.Fs, std.sys.Clock } {
+    let book = Book {}
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if do_job(move job, mut book, to, stops) is .Some(report) { let _ = to.send(.Report(move report)) }
+    }
+    let _ = to.send(.LaneClosed)
+}
+
+pub fn do_job(move job: Job, mut book: Book, to: std.sync.Sink<Input>, stops: Stops) -> Option<Report>
+    needs { std.sys.Fs, std.sys.Clock } {
+    match move job {
+        .Append { path, lines, live } => .Some(.Appended { ok: book.append(path, lines, live) })
+        .Save { file, path, text } => .Some(.Saved { file, ok: save_text(path, text) })
+        .Claim { id, claim } => .Some(.Claimed { id, end: claim_file(claim) })
+        .Place { id, part, folder, name, over } => .Some(.Placed { id, end: told(try place_file(part, folder, name, over)) })
+        .Look { files, why } => .Some(.Looked { files: [(f.0, f.1.clone(), sight_of(f.1)) for f in files], why })
+        // One that is gone is what was wanted. One that cannot be removed takes up room, and no more:
+        // nothing refers to it, and nobody can do anything about it.
+        .Drop { own } => {
+            drop_file(own) catch { std.sys.IoError { .. } => return .None }
+            .None
+        }
+        .DropPieces { path } => {
+            drop_pieces(path) catch { std.sys.IoError { .. } => return .None }
+            .None
+        }
+        .Move { id, own, folder, name } => .Some(.Moved { id, end: if is_there(own) { .Some(told(try move_file(own.path, folder, name) { stops.wants(id) })) } else { .None } })
+        .Join { id, piece, target, at } => .Some(.Joined { id, end: told(try join_piece(piece, target, at)) })
+        .Digest { id, work, path, algorithm } => {
+            let next = std.sys.Clock.now() + DIGEST_STEP
+            let end: Option<Result<str, Trouble>> = try {
+                .Some(.Ok(digest_file(path, algorithm) { read =>
+                    if std.sys.Clock.now() >= next {
+                        next = std.sys.Clock.now() + DIGEST_STEP
+                        let _ = to.send(.Report(.Digesting { id, work, read }))
+                    }
+                    !stops.wants(work)
+                }?))
+            } catch {
+                Stopped {} => .None
+                std.sys.IoError { kind, .. } => .Some(.Err(trouble_of(kind)))
+            }
+            .Some(.Digested { id, work, end })
+        }
+    }
+}
+
+priv fn told<T>(move end: Result<T, std.sys.IoError>) -> Result<T, Trouble> {
+    match move end {
+        .Ok(value) => .Ok(move value)
+        .Err(e) => .Err(trouble_of(e.kind))
+    }
+}

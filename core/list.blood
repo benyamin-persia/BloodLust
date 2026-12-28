@@ -1,0 +1,282 @@
+/// All downloads, in the order of starting. Every question that a change or the next start asks is
+/// answered without a walk through the list, which may have 50 000 of them.
+namespace bloodlust_core
+
+/// Room between two neighbours, so that one can go between them without touching any other.
+priv const GAP: u64 = 1 << 24
+
+/// Where an item is filed. Compared with the item itself when it has changed.
+@derive(std.Eq)
+priv struct Seat {
+    rank: u64
+    prev: u64
+    next: u64
+    waits_in: Option<u64> = .None
+    link: u64 = 0
+    path: u64 = 0
+    part: u64 = 0
+    counts: bool = false
+    done: u64 = 0
+    size: u64 = 0
+}
+
+/// What an item needs after a change.
+@derive(std.Eq, Copy)
+pub struct Dirt {
+    pub show: bool = false
+    pub save: bool = false
+}
+
+/// Of everything that waits.
+@derive(std.Eq, std.Show, Copy)
+pub struct Tally {
+    pub count: u64 = 0
+    pub done: u64 = 0
+    pub size: u64 = 0
+}
+
+pub struct List {
+    pub items: Vec<Item> = []
+    /// One for each item.
+    seats: Vec<Seat> = []
+    index: Map<u64, u64> = Map.new()
+    first: u64 = 0
+    last: u64 = 0
+    /// For each queue: who waits there, by rank. Those outside of queues, and those that a person has
+    /// started, are under 0.
+    waiting: Map<u64, std.BTreeSet<(u64, u64)>> = Map.new()
+    pub tally: Tally = Tally {}
+    /// Hashes of addresses and of paths, each with the ids that have them.
+    links: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+    paths: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+    /// Whether the system takes `A.zip` and `a.zip` for one file.
+    pub one_case: bool = false
+    pub dirty: Map<u64, Dirt> = Map.new()
+}
+
+pub fn List.at(l: List, id: u64) -> Option<u64> { l.index.get_cloned(id) }
+
+pub fn List.view(l: List, id: u64) -> Option<view Item> from { l } {
+    match l.index.get_cloned(id) {
+        .Some(i) => .Some(l.items[i])
+        .None => .None
+    }
+}
+
+pub fn List.len(l: List) -> u64 { l.items.len() }
+
+/// Changes one item, and files it again. What the window sees may have changed, and so may what is
+/// saved.
+pub fn List.change(mut l: List, id: u64, f: |mut Item| -> () from { f }) {
+    l.edit(id, Dirt { show: true, save: true }, f)
+}
+
+/// The same for a change that the window hears of in another way, or that is not worth a line.
+pub fn List.edit(mut l: List, id: u64, dirt: Dirt, f: |mut Item| -> () from { f }) {
+    let .Some(i) = l.at(id) else { return }
+    f(mut l.items[i])
+    l.file(i)
+    l.mark(id, dirt)
+}
+
+priv fn List.mark(mut l: List, id: u64, dirt: Dirt) {
+    if !dirt.show && !dirt.save { return }
+    let old = l.dirty.get_cloned(id) ?? Dirt {}
+    l.dirty.insert(id, Dirt { show: old.show || dirt.show, save: old.save || dirt.save })
+}
+
+/// Puts a new one at the end.
+pub fn List.add(mut l: List, move item: Item) {
+    l.add_quietly(move item)
+    let id = l.last
+    l.mark(id, Dirt { show: true, save: true })
+}
+
+/// The same for one that is saved already, at the start.
+pub fn List.add_quietly(mut l: List, move item: Item) {
+    let id = item.view.id
+    let rank = if l.at(l.last) is .Some(i) { l.seats[i].rank + GAP } else { GAP }
+    let i = l.items.len()
+    l.index.insert(id, i)
+    l.items.push(move item)
+    l.seats.push(Seat { rank, prev: l.last, next: 0 })
+    if l.at(l.last) is .Some(p) { l.seats[p].next = id } else { l.first = id }
+    l.last = id
+    l.file(i)
+}
+
+/// Takes one off the list. Nothing refers to it afterwards.
+pub fn List.take(mut l: List, id: u64) -> Option<Item> {
+    let i = l.at(id)?
+    l.unlink(i)
+    l.refile(i, Seat { rank: l.seats[i].rank, prev: 0, next: 0 })
+    let _ = l.index.remove(id)
+    let _ = l.dirty.remove(id)
+    let _ = l.seats.swap_remove(i) catch { std.NotFound => return .None }
+    let item = (try l.items.swap_remove(i)).ok()
+    if i < l.items.len() { l.index.insert(l.items[i].view.id, i) }
+    item
+}
+
+/// Files the item at `i` as it is now.
+priv fn List.file(mut l: List, i: u64) {
+    let old = l.seats[i]
+    let v: view Item = l.items[i]
+    let waits = v.view.status is .Waiting
+    let seat = Seat {
+        rank: old.rank, prev: old.prev, next: old.next,
+        waits_in: if waits && !v.held { .Some(if v.asked { 0 } else { v.view.queue ?? 0 }) } else { .None }
+        link: hash_of(v.view.url, false)
+        path: hash_of("${v.view.folder}/${v.view.name}", l.one_case)
+        part: if v.part.is_empty() { 0 } else { hash_of(v.part, l.one_case) }
+        counts: waits && !v.held
+        done: if waits && v.view.size is .Some(_) { v.view.done } else { 0 }
+        size: if waits { v.view.size ?? 0 } else { 0 }
+    }
+    l.refile(i, move seat)
+}
+
+priv fn hash_of(text: str, one_case: bool) -> u64 {
+    // 0 stands for nothing.
+    let same: str = if one_case { std.text.lower(text) } else { text.clone() }
+    std.num.max(std.hash.wyhash(same, 0), 1)
+}
+
+priv fn List.refile(mut l: List, i: u64, move seat: Seat) {
+    let id = l.items[i].view.id
+    let old = l.seats[i]
+    if old == seat { return }
+    if old.rank != seat.rank || old.waits_in != seat.waits_in {
+        if old.waits_in is .Some(q) { let _ = l.waiting.modify(q) { mut set => let _ = set.remove((old.rank, id)) } }
+        if seat.waits_in is .Some(q) {
+            let _ = l.waiting.ensure(q, std.BTreeSet.new<(u64, u64)>())
+            let _ = l.waiting.modify(q) { mut set => let _ = set.insert((seat.rank, id)) }
+        }
+    }
+    move_hash(mut l.links, id, old.link, seat.link)
+    // The file and its unfinished part are never in each other's way: both are in one set.
+    if old.path != seat.path || old.part != seat.part {
+        move_hash(mut l.paths, id, old.path, 0)
+        move_hash(mut l.paths, id, old.part, 0)
+        move_hash(mut l.paths, id, 0, seat.path)
+        move_hash(mut l.paths, id, 0, seat.part)
+    }
+    if old.counts { l.tally = Tally { count: l.tally.count - 1, done: l.tally.done - old.done, size: l.tally.size - old.size } }
+    if seat.counts { l.tally = Tally { count: l.tally.count + 1, done: l.tally.done + seat.done, size: l.tally.size + seat.size } }
+    l.seats[i] = seat
+}
+
+priv fn move_hash(mut set: std.BTreeSet<(u64, u64)>, id: u64, old: u64, new: u64) {
+    if old == new { return }
+    if old != 0 { let _ = set.remove((old, id)) }
+    if new != 0 { let _ = set.insert((new, id)) }
+}
+
+/// The first one that waits in this queue, or outside of all with 0.
+pub fn List.next_waiting(l: List, queue: u64) -> Option<u64> {
+    let first = l.waiting.get_view(queue)?.first_cloned()?
+    .Some(first.1)
+}
+
+/// The oldest download with this address.
+pub fn List.with_link(l: List, url: str) -> Option<u64> {
+    l.found(l.links, hash_of(url, false)) { item => item.view.url == url }
+}
+
+/// The oldest download, but for `but`, whose file or unfinished part is `name` in `folder`.
+pub fn List.with_path(l: List, folder: str, name: str, but: u64) -> Option<u64> {
+    let path = path_in(folder, name)
+    let by_name = l.found(l.paths, hash_of("$folder/$name", l.one_case)) { item =>
+        item.view.id != but && same_path(item.view.name, name, l.one_case) && same_path(item.view.folder, folder, l.one_case)
+    }
+    if by_name is .Some(_) { by_name } else { l.with_part(path, but) }
+}
+
+/// Another one than `but` that has the same unfinished file.
+pub fn List.with_part(l: List, part: str, but: u64) -> Option<u64> {
+    l.found(l.paths, hash_of(part, l.one_case)) { item => item.view.id != but && same_path(item.part, part, l.one_case) }
+}
+
+/// The finished download whose file is, or was, `name` in `folder`. One that is not finished may have
+/// this name too, but no file.
+pub fn List.finished_at(l: List, folder: str, name: str) -> Option<u64> {
+    l.found(l.paths, hash_of("$folder/$name", l.one_case)) { item =>
+        item.view.status is .Finished && same_path(item.view.name, name, l.one_case) && same_path(item.view.folder, folder, l.one_case)
+    }
+}
+
+/// The download, but for `but`, that has a file of this name here.
+pub fn List.owner_of(l: List, folder: str, name: str, but: u64) -> Option<u64> {
+    l.found(l.paths, hash_of("$folder/$name", l.one_case)) { item => item.view.id != but && item.has_file_at(folder, name, l.one_case) }
+}
+
+pub fn same_path(a: str, b: str, one_case: bool) -> bool { a == b || (one_case && std.text.lower(a) == std.text.lower(b)) }
+
+priv fn List.found(l: List, set: std.BTreeSet<(u64, u64)>, hash: u64, fits: Item -> bool from { fits }) -> Option<u64> {
+    let out: Option<u64> = .None
+    set.for_each_range(.Included((hash, 0)), .Included((hash, std.u64.MAX))) { e =>
+        if out is .None && l.view(e.1) is .Some(item) && fits(item) { out = .Some(e.1) }
+    }
+    out
+}
+
+/// All ids, in order.
+pub fn List.order(l: List) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(l.len())
+    let at = l.first
+    while l.at(at) is .Some(i) {
+        out.push(at)
+        at = l.seats[i].next
+    }
+    out
+}
+
+/// The one that comes after `id`, or 0.
+pub fn List.after(l: List, id: u64) -> u64 { if l.at(id) is .Some(i) { l.seats[i].next } else { 0 } }
+
+priv fn List.unlink(mut l: List, i: u64) {
+    let seat = l.seats[i]
+    if l.at(seat.prev) is .Some(p) { l.seats[p].next = seat.next } else { l.first = seat.next }
+    if l.at(seat.next) is .Some(n) { l.seats[n].prev = seat.prev } else { l.last = seat.prev }
+}
+
+/// Moves `ids` in front of `before`, or to the end, in the order they have in `ids`. The same as
+/// `moved_order`, for the cost of those that move.
+pub fn List.shift(mut l: List, ids: Vec<u64>, before: Option<u64>) {
+    let going: Set<u64> = Set.new()
+    let block = [id for id in ids if l.index.contains(id) && going.insert(id)]
+    // When the one in front of which they go moves itself, the next that stays takes its part.
+    let front = before ?? 0
+    while going.contains(front) { front = l.after(front) }
+    for id in block { if l.at(id) is .Some(i) { l.unlink(i) } }
+    let behind = if l.at(front) is .Some(f) { l.seats[f].prev } else { l.last }
+    let low = if l.at(behind) is .Some(b) { l.seats[b].rank } else { 0 }
+    let step = GAP
+    if l.at(front) is .Some(f) { step = (l.seats[f].rank - low) / (block.len() + 1) }
+    let prev = behind
+    let rank = low
+    for id in block {
+        let .Some(i) = l.at(id) else { continue }
+        rank += step
+        l.link(prev, id)
+        l.refile(i, Seat { rank, prev, ..l.seats[i] })
+        prev = id
+    }
+    l.link(prev, if l.index.contains(front) { front } else { 0 })
+    if step == 0 { l.renumber() }
+}
+
+/// Makes `next` the one after `prev`. 0 stands for the end on that side.
+priv fn List.link(mut l: List, prev: u64, next: u64) {
+    if l.at(prev) is .Some(p) { l.seats[p].next = next } else { l.first = next }
+    if l.at(next) is .Some(n) { l.seats[n].prev = prev } else { l.last = prev }
+}
+
+/// Gives all of them room again. That is needed once in many moves to one place.
+priv fn List.renumber(mut l: List) {
+    let rank: u64 = 0
+    for id in l.order() {
+        rank += GAP
+        if l.at(id) is .Some(i) { l.refile(i, Seat { rank, ..l.seats[i] }) }
+    }
+}

@@ -1,0 +1,176 @@
+//! The queues, against what the core makes of them.
+
+use bloodlust_link::protocol::{Event, Msg, Queue};
+use rune::{Key, Mods};
+
+use super::hands::Hands;
+
+const WIDE: (f32, f32) = (1280.0, 1400.0);
+
+impl Hands {
+    fn queues(&self) -> &[Queue] {
+        &self.0.state.core.queues
+    }
+
+    /// Does what the core does with a queue that is saved or removed.
+    fn answer(&mut self, sent: &[Msg]) {
+        let mut queues = self.queues().to_vec();
+        for msg in sent {
+            match msg {
+                Msg::SaveQueue(new) => {
+                    let mut new = new.clone();
+                    if let Some(old) = queues.iter_mut().find(|old| old.id == new.id) {
+                        *old = new;
+                    } else {
+                        new.id = queues.iter().map(|own| own.id).max().unwrap_or(0) + 1;
+                        queues.push(new);
+                    }
+                }
+                Msg::RemoveQueue { id } => queues.retain(|own| own.id != *id),
+                _ => {}
+            }
+        }
+        self.0.update(|state, _| {
+            state.apply(Event::Queues(queues));
+        });
+        self.pass();
+    }
+
+    /// The one queue that was saved since the last time.
+    fn saved(&mut self) -> Queue {
+        let sent = self.sent();
+        let [Msg::SaveQueue(queue)] = &*sent else {
+            panic!("{sent:?}");
+        };
+        self.answer(&sent);
+        queue.clone()
+    }
+}
+
+#[test]
+fn a_queue_is_stopped_and_started() {
+    let mut hands = Hands::on("covens", WIDE);
+    hands.press("covens/stop");
+    assert_eq!(hands.sent(), [Msg::StopQueue { id: 1 }]);
+    hands.press("coven/2");
+    hands.press("covens/start");
+    assert_eq!(hands.sent(), [Msg::StartQueue { id: 2 }]);
+}
+
+#[test]
+fn a_new_queue_opens_and_waits_for_its_name() {
+    for scene in ["covens", "covens-empty"] {
+        let mut hands = Hands::on(scene, WIDE);
+        hands.press("covens/new");
+        let new = hands.saved();
+        assert_eq!(new.id, 0);
+        let id = hands.queues().last().unwrap().id;
+        assert_eq!(hands.0.state.covens.open(), Some(id));
+        // What is written goes into its name at once, over the one it came with.
+        for letter in ["D", "u", "s", "k"] {
+            hands.key(Key::Text(letter.to_owned()), Mods::NONE);
+        }
+        assert_eq!(hands.sent(), []);
+        hands.enter();
+        let named = hands.saved();
+        assert_eq!((named.id, &*named.name), (id, "Dusk"));
+    }
+}
+
+#[test]
+fn a_field_is_kept_when_it_is_left_and_not_before() {
+    let mut hands = Hands::on("covens", WIDE);
+    hands.write("covens/1/limit", "25 MB/s");
+    assert_eq!(hands.sent(), []);
+    hands.press("covens/1/name");
+    assert_eq!(hands.saved().limit, 25_000_000);
+    // And so it is when another queue is opened, and it stays with its own.
+    hands.write("covens/1/name", "Midnight");
+    hands.press("coven/3");
+    let queue = hands.saved();
+    assert_eq!((queue.id, &*queue.name), (1, "Midnight"));
+    assert_eq!(hands.queues()[2].name, "Weekend");
+}
+
+#[test]
+fn what_cannot_be_is_never_sent_and_stays_to_be_put_right() {
+    let mut hands = Hands::on("covens", WIDE);
+    hands.write("covens/1/until", "dawn");
+    hands.enter();
+    hands.press("covens/1/name");
+    assert_eq!(hands.sent(), []);
+    let field = |hands: &Hands| {
+        let all = hands.0.elements();
+        let own = all
+            .iter()
+            .find(|el| el.key.as_deref() == Some("covens/1/until"));
+        own.and_then(|el| el.text.clone()).unwrap()
+    };
+    assert_eq!(field(&hands), "dawn");
+    hands.write("covens/1/until", "7");
+    hands.enter();
+    assert_eq!(hands.saved().schedule.until, Some(420));
+    assert_eq!(field(&hands), "07:00");
+}
+
+/// An answer of the core to something else comes while a field is written in.
+#[test]
+fn an_answer_does_not_disturb_whoever_writes() {
+    let mut hands = Hands::on("covens", WIDE);
+    hands.press("covens/stops");
+    let sent = hands.sent();
+    hands.write("covens/1/name", "Mid");
+    hands.answer(&sent);
+    hands.key(Key::Text("night".to_owned()), Mods::NONE);
+    hands.enter();
+    assert_eq!(hands.saved().name, "Midnight");
+}
+
+#[test]
+fn the_dial_is_seen_at_once_and_sent_when_it_is_let_go() {
+    let mut hands = Hands::on("covens", WIDE);
+    // A quarter around the middle, from nine in the evening back to three in the afternoon.
+    let way = [[0.0, 0.0], [-31.0, 74.0], [0.0, 148.0]];
+    let turned = hands.queues()[0].schedule.clone();
+    hands.drag("covens/dial/from", &way);
+    let queue = hands.saved();
+    assert_eq!(queue.schedule.from, 15 * 60);
+    assert_eq!(queue.schedule.until, turned.until);
+}
+
+#[test]
+fn a_queue_is_removed_after_a_question_and_the_next_one_comes() {
+    let mut hands = Hands::on("covens", WIDE);
+    hands.press("covens/remove");
+    assert_eq!(hands.sent(), []);
+    hands.press("ask/remove");
+    let sent = hands.sent();
+    assert_eq!(sent, [Msg::RemoveQueue { id: 1 }]);
+    hands.answer(&sent);
+    assert_eq!(hands.0.state.covens.open(), Some(2));
+    for id in [2, 3] {
+        hands.answer(&[Msg::RemoveQueue { id }]);
+    }
+    assert_eq!(hands.0.state.covens.open(), None);
+    assert!(hands.has("covens/new"));
+}
+
+/// Only what is in the open queue is there, for the eye as for the keys.
+#[test]
+fn keys_reach_nothing_that_is_not_shown() {
+    let all = Mods {
+        cmd: true,
+        ..Mods::NONE
+    };
+    let mut hands = Hands::on("covens", WIDE);
+    let shown = hands.0.state.list.shown().to_vec();
+    assert_eq!(shown, [2, 3, 4, 5, 7, 8]);
+    hands.press("coven/2");
+    hands.key(Key::Command('a'), all);
+    hands.key(Key::Delete, Mods::NONE);
+    assert_eq!(hands.sent(), []);
+    hands.answer(&[1, 2, 3].map(|id| Msg::RemoveQueue { id }));
+    hands.key(Key::Command('a'), all);
+    hands.key(Key::Delete, Mods::NONE);
+    assert_eq!(hands.sent(), []);
+}

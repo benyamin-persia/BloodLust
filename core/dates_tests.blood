@@ -1,0 +1,29 @@
+namespace bloodlust_core
+
+test "dates of servers" {
+    let rows: [(str, Option<i64>); 14] = [
+        ("Sun, 06 Nov 1994 08:49:37 GMT", .Some(784_111_777_000)), ("Sunday, 06-Nov-94 08:49:37 GMT", .Some(784_111_777_000)),
+        ("Sun Nov  6 08:49:37 1994", .Some(784_111_777_000)), ("Thu, 01 Jan 1970 00:00:00 GMT", .Some(0)),
+        ("Thu, 29 Feb 2024 23:59:59 GMT", .Some(1_709_251_199_000)), ("Fri, 01 Mar 2024 00:00:00 GMT", .Some(1_709_251_200_000)),
+        ("Wed, 31 Dec 1969 23:59:59 GMT", .None), ("", .None), ("yesterday", .None), ("Sun, 06 Nov 1994", .None),
+        ("Sun, 32 Nov 1994 08:49:37 GMT", .None), ("Sun, 06 Foo 1994 08:49:37 GMT", .None), ("Sun, 06 Nov 1994 25:49:37 GMT", .None),
+        ("Sun, 06 Nov 1994 08:49 GMT", .None),
+    ]
+    for r in rows { assert read_http_date(r.0) == r.1 }
+}
+
+test "no text is too odd for a date" {
+    let (good, odd) = (0u64, 0u64)
+    for seed in 0..5_000u64 {
+        let t = std.tape.fresh(seed)
+        // A date that is right, but for some of its words.
+        let words: [str; 9] = ["Sun,", "06", "Nov", "1994", "08:49:37", "-", ":", "99999999999999999999", "é"]
+        let text = ""
+        for i in 0..5 { if t.pick(9) != 0 { text.push("${words[if t.pick(4) == 0 { t.pick(9) } else { i }]} ") } }
+        let read = read_http_date(text)
+        if read is .Some(_) { good += 1 } else { odd += 1 }
+        assert (read ?? 0) >= 0
+    }
+    // The cases reach what they are for.
+    assert good > 100 && odd > 100
+}
