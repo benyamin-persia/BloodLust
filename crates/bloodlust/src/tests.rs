@@ -12,7 +12,9 @@ mod layout;
 mod lists;
 mod meanwhile;
 mod offer;
+mod places;
 mod rail;
+mod start;
 
 use bloodlust_link::protocol::{Download, Event, Pulse, Status};
 use rune::{Env, RenderTier, Runtime};

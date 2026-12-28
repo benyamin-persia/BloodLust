@@ -255,6 +255,7 @@ fn pulse(state: &State, look: &Look) -> El {
         ))
         .child(
             beside(space::TIGHT)
+                .instant_changes()
                 .items_baseline()
                 .child(figure.shrink_by(0.0))
                 .child(unit),

@@ -28,6 +28,11 @@ const LONGEST: Duration = Duration::from_secs(60);
 const STEP: Duration = Duration::from_millis(20);
 /// Seldom enough for a window that is painted without a graphics card.
 const LOOK: Duration = Duration::from_millis(100);
+/// Longer than any change of the window takes, so that the picture shows it as it stays.
+const CHANGE: Duration = Duration::from_secs(1);
+/// So many frames have to be painted in it, or it was over before a slow window came to show any
+/// of it. One that has nothing to paint is still as well, which five times as long tells.
+const PAINTED: u32 = 3;
 /// Where to put a picture of the window at the end.
 const PICTURE: &str = "BLOODLUST_PICTURE";
 
@@ -73,6 +78,8 @@ enum Step {
     /// Until the dialog has the link, and the server has said how large the file is.
     Dialog,
     Download,
+    /// Until everything has come to its place: since when, and how many frames there were by then.
+    Rest(Instant, u32),
     /// Until the picture of the window has come.
     Picture,
     /// Until another start of the program has handed its link to this one.
@@ -139,13 +146,23 @@ impl Trial {
                 }
                 if own.status == Status::Finished {
                     check(&Path::new(&own.folder).join(&own.name))?;
-                    self.step = Step::Picture;
+                    self.step = Step::Rest(Instant::now(), FRAMES.load(Ordering::Relaxed));
                     return Ok(true);
                 }
             }
-            Step::Picture | Step::Link | Step::Done => {}
+            Step::Rest(..) | Step::Picture | Step::Link | Step::Done => {}
         }
         Ok(false)
+    }
+
+    /// Whether nothing in the window moves any more.
+    fn rests(&self) -> bool {
+        let Step::Rest(since, before) = self.step else {
+            return false;
+        };
+        let painted = FRAMES.load(Ordering::Relaxed).wrapping_sub(before);
+        let waited = since.elapsed();
+        waited >= CHANGE && painted >= PAINTED || waited >= CHANGE * 5
     }
 
     fn late(&self) -> String {
@@ -357,18 +374,21 @@ fn look_in(state: &mut State, tx: &mut Tx) {
     };
     match own.go(state) {
         Ok(false) if own.step == Step::Link && state.form.is_some() => own.step = Step::Done,
-        Ok(false) => {}
-        // Once: a picture may take longer than it is until the next look.
-        Ok(true) => tx.capture_frame(|_: &mut State, picture, _| match seen(picture) {
-            Ok(()) => {
-                if let Some(own) = trial().as_mut() {
-                    own.step = Step::Link;
+        Ok(false) if own.rests() => {
+            // Once: a picture may take longer than it is until the next look.
+            own.step = Step::Picture;
+            tx.capture_frame(|_: &mut State, picture, _| match seen(picture) {
+                Ok(()) => {
+                    if let Some(own) = trial().as_mut() {
+                        own.step = Step::Link;
+                    }
                 }
-            }
-            Err(problem) => {
-                let _ = FAULT.set(problem);
-            }
-        }),
+                Err(problem) => {
+                    let _ = FAULT.set(problem);
+                }
+            });
+        }
+        Ok(_) => {}
         Err(problem) => {
             let _ = FAULT.set(problem);
         }

@@ -254,7 +254,7 @@ fn with_body(look: &Look, page: El, body: El) -> El {
 /// Where there is one column: what is in the queue, or its rules.
 fn parts(state: &State, look: &Look, queue: &Queue) -> El {
     let many = state.list.in_queue(queue.id).of(Filter::All);
-    let downloads = format!("Downloads\u{2002}{}", figures::grouped(many));
+    let downloads = figures::beside("Downloads", many);
     let parts = tabs(
         look,
         "covens/part",
@@ -544,14 +544,20 @@ impl Rules<'_> {
                 "Stop when it is done",
                 "Otherwise it waits for new downloads.",
                 stops,
-            ),
+            )
+            .key("stops"),
             setting(
                 look,
                 "When it is done",
                 "You get a minute to cancel.",
                 self.after(),
-            ),
-            rune::row().w_full().justify_center().child(remove),
+            )
+            .key("after"),
+            rune::row()
+                .key("remove")
+                .w_full()
+                .justify_center()
+                .child(remove),
         ]);
         all
     }

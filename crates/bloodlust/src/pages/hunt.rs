@@ -78,7 +78,12 @@ fn altar(state: &State, look: &Look) -> El {
         orb,
     );
     let figure = if small { type_::NUMBER } else { SPEED };
+    // The beat comes and goes before them, and without keys they would change places with it. What
+    // stands beside a number that gets wider moves in the same frame, or they would lie on each
+    // other.
     let speed = beside(space::SNUG)
+        .key("hunt/speed")
+        .instant_changes()
         .items_baseline()
         .child(uncut("", figure, theme.title).live_text_reflow(&flow.speed[0]))
         .child(uncut("", type_::HEADING, theme.ink_soft).live_text_reflow(&flow.speed[1]));
@@ -91,10 +96,13 @@ fn altar(state: &State, look: &Look) -> El {
     let left =
         (!narrow).then(|| line("", type_::BODY, theme.ink_soft).live_text_reflow(&flow.left));
     let told = beside(space::WIDE)
+        .key("hunt/told")
+        .instant_changes()
         .child(line(runs, type_::BODY, theme.ink_soft))
         .children(left);
     // The heartbeat goes through all the room between the heart and the buttons, under the number.
     let beat = rune::el()
+        .key("hunt/beat")
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
         .h(orb * 0.25)
         .opacity(BEAT)
@@ -152,7 +160,7 @@ fn tools(state: &State, look: &Look) -> El {
     let counts = state.list.counts();
     let labels = Filter::ALL.map(|filter| match counts.of(filter) {
         0 => filter.name().to_owned(),
-        many => format!("{}\u{2002}{}", filter.name(), figures::grouped(many)),
+        many => figures::beside(filter.name(), many),
     });
     let items: Vec<Segment<'_>> = labels.iter().map(|label| Segment::words(label)).collect();
     let selected = Filter::ALL

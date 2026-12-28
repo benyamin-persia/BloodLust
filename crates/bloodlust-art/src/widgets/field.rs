@@ -1,6 +1,6 @@
 //! Something to type into.
 
-use rune::{El, TextEdit, Tx};
+use rune::{El, TextEdit, Transition, Tx};
 
 use super::held::{WELL, plated};
 use super::{Button, CONTROL, beside};
@@ -130,6 +130,8 @@ impl<'a> Field<'a> {
             // All of the field answers to a press, not only the line of its text.
             input.h(CONTROL).py((CONTROL - font.line_height) * 0.5)
         };
+        // Another one takes its place when it gets more lines or fewer, with the same words in it.
+        let input = input.transition(Transition::none());
         let ring = if self.invalid {
             theme.wound
         } else {

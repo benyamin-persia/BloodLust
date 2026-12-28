@@ -9,10 +9,11 @@ use crate::app::State;
 use crate::bridge::Bridge;
 use crate::{familiar, scenes};
 
-fn familiar_with(scene: &str) -> Hands {
+pub(super) fn familiar_with(scene: &str) -> Hands {
     let app = App::new(AppSpec::<State> {
         fonts: &bloodlust_art::type_::FONTS,
         families: bloodlust_art::type_::FAMILIES,
+        poll: Some(State::poll_at),
         ..AppSpec::new("", familiar::SIZE, State::new, familiar::view)
     });
     let mut window = app.headless_runtime(familiar::SIZE, Env::new(true, 1.0));

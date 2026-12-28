@@ -229,7 +229,8 @@ fn row(state: &State, download: &Download, heads: &[&'static Head], now: i64) ->
     let own = state.moves.of(download, state.units());
     let cells = heads.iter().map(|head| {
         let cell = cell(state, look, download, &own, head.column, now);
-        let cell = placed(cell, head);
+        // Another column can come before it.
+        let cell = placed(cell, head).key(head.key);
         // The row says all of it.
         if head.column == Column::Name {
             cell

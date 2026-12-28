@@ -24,7 +24,9 @@ pub(super) fn remove_files(state: &State, look: &Look, ids: &[Id]) -> El {
     };
     let known = ids.iter().filter_map(|id| state.core.downloads.get(id));
     let names = known.take(NAMES).map(|download| {
-        line(&*download.name, type_::BODY, theme.ink).help_when_truncated(&*download.name)
+        let name = line(&*download.name, type_::BODY, theme.ink);
+        name.help_when_truncated(&*download.name)
+            .key(download.id.to_string())
     });
     let more = ids.len().checked_sub(NAMES).filter(|more| *more > 0);
     let more = more.map(|more| {
@@ -33,6 +35,7 @@ pub(super) fn remove_files(state: &State, look: &Look, ids: &[Id]) -> El {
             type_::BODY,
             theme.ink_soft,
         )
+        .key("more")
     });
     let hint = "The files go to the trash of your system, where you can still get them.";
     let body = below(space::GAP)

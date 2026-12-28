@@ -248,7 +248,11 @@ pub(super) fn dialog(state: &State, look: &Look, edit: &Edit) -> El {
         .child(named(look, "Link", url))
         .child(beside(0.0).child(toggle))
         .children(more)
-        .child(words(hint, type_::SECOND, ink).min_h(type_::SECOND.line_height));
+        .child(
+            words(hint, type_::SECOND, ink)
+                .key("edit/hint")
+                .min_h(type_::SECOND.line_height),
+        );
     let cancel = Button::quiet(look, "edit/cancel", "Cancel").on_press(close);
     let done = Button::main(look, "edit/save", "Save")
         .disabled(!ready)

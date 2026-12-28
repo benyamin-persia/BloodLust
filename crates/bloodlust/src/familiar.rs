@@ -119,6 +119,7 @@ fn speed(state: &State, look: &Look) -> El {
     let theme = &look.theme;
     at(ORB)
         .inert()
+        .instant_changes()
         .child(uncut("", type_::NAME, theme.title).live_text_reflow(number))
         .child(uncut("", type_::META, theme.ink).live_text_reflow(unit))
 }
@@ -156,8 +157,8 @@ fn buttons(state: &State, look: &Look) -> [El; 3] {
     .on_press(|state: &mut State, tx: &mut Tx| state.turn_familiar(tx));
     let [first, second, third] = BUTTONS;
     [
-        at(first).child(all),
-        at(second).child(window),
-        at(third).child(close),
+        at(first).key("first").child(all),
+        at(second).key("second").child(window),
+        at(third).key("third").child(close),
     ]
 }

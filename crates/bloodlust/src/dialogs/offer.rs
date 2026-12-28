@@ -47,7 +47,7 @@ pub(crate) fn dialog(state: &State, look: &Look) -> Option<El> {
     let room = room(state, look, draft);
     // Beside three buttons it needs a window that is not narrow.
     let (body, beside_them) = if look.breadth() == Breadth::Narrow {
-        (body.child(room), rune::el().grow(1.0))
+        (body.child(room.key("offer/room")), rune::el().grow(1.0))
     } else {
         (body, room)
     };
@@ -103,9 +103,10 @@ fn body(state: &State, look: &Look, draft: &Draft, form: &Form) -> El {
             [only] => Some(one(state, look, form, only)),
             many => Some(list(look, draft, many)),
         })
-        .children(twins.then(|| duplicates(look, draft)))
-        .child(place(state, look, draft, form))
-        .child(more(state, look, draft, form))
+        // What comes and goes would else change places with what is behind it.
+        .children(twins.then(|| duplicates(look, draft).key("offer/twins")))
+        .child(place(state, look, draft, form).key("offer/place"))
+        .child(more(state, look, draft, form).key("offer/rarer"))
 }
 
 fn one(state: &State, look: &Look, form: &Form, item: &DraftItem) -> El {
@@ -130,8 +131,14 @@ fn name_field(look: &Look, form: &Form) -> El {
     })
 }
 
-/// What the server said about a link.
+/// What the server said about a link. One answer takes the place of another at once, or their words
+/// would be read through each other.
 fn known(state: &State, look: &Look, item: &DraftItem) -> El {
+    let own = answer(state, look, item).grow(1.0).min_w(0.0);
+    rune::row().min_w(0.0).instant_changes().child(own)
+}
+
+fn answer(state: &State, look: &Look, item: &DraftItem) -> El {
     let theme = &look.theme;
     if let Some(fault) = &item.fault {
         return line(&*fault.title, type_::SECOND, theme.wound).help(&*fault.hint);
@@ -270,8 +277,12 @@ fn row(state: &State, look: &Look, form: &Form, item: &DraftItem) -> El {
     let narrow = look.breadth() == Breadth::Narrow;
     let quality = quality(state, look, item);
     // Where there is no room for both, what a person can choose is more than what is only told.
-    let known =
-        (!narrow || quality.is_none()).then(|| known(state, look, item).w(KNOWN).shrink_by(0.0));
+    let known = (!narrow || quality.is_none()).then(|| {
+        known(state, look, item)
+            .w(KNOWN)
+            .shrink_by(0.0)
+            .key("known")
+    });
     let row = beside(space::SNUG)
         .w_full()
         .h(space::LINE)
@@ -444,11 +455,11 @@ fn more(state: &State, look: &Look, draft: &Draft, form: &Form) -> El {
             }
         })
         .expanded(form.more);
-    let toggle = rune::row().child(toggle);
+    let all = below(space::GAP).child(rune::row().child(toggle));
     // What is wrong has to be seen.
     let wrong = state.wrong_in_form();
     if !form.more && wrong.is_none() {
-        return toggle;
+        return all;
     }
     let usual = state
         .core
@@ -500,17 +511,15 @@ fn more(state: &State, look: &Look, draft: &Draft, form: &Form) -> El {
             });
         named(look, "Checksum", field)
     });
-    below(space::GAP)
-        .child(toggle)
-        .child(pair([
-            named(look, "Connections for one file", connections),
-            named(look, "Speed limit", limit),
-        ]))
-        .child(pair([
-            named(look, "User name", user),
-            named(look, "Password", password),
-        ]))
-        .children(checksum)
+    all.child(pair([
+        named(look, "Connections for one file", connections),
+        named(look, "Speed limit", limit),
+    ]))
+    .child(pair([
+        named(look, "User name", user),
+        named(look, "Password", password),
+    ]))
+    .children(checksum)
 }
 
 /// How much it is, and whether there is room for it, or what is wrong.

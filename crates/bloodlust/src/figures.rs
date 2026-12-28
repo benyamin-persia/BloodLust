@@ -195,6 +195,12 @@ pub(crate) fn moment(at: i64, now: i64) -> String {
     format!("{}, {}", day(at, now), clock(on.hour * 60 + on.minute))
 }
 
+/// "Running 3". The wide space is one that our fonts have: another font would first be looked for,
+/// and the words would stand differently for a moment.
+pub(crate) fn beside(name: &str, many: usize) -> String {
+    format!("{name}\u{2007}{}", grouped(many))
+}
+
 /// `1 file`, `1 234 files`.
 pub(crate) fn count(many: usize, one: &str, more: &str) -> String {
     let word = if many == 1 { one } else { more };
@@ -243,6 +249,11 @@ mod tests {
             let size = 1_u64 << power;
             [size - 1, size, size + 1, size / 3 * 4, size / 1000 * 1000]
         })
+    }
+
+    #[test]
+    fn a_count_stands_a_little_off_its_name() {
+        assert_eq!(beside("Running", 12), "Running\u{2007}12");
     }
 
     #[test]

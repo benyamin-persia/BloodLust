@@ -142,7 +142,12 @@ pub fn tabs<S: 'static>(
             item.sign
                 .map(|own| sign(own, 18.0, ink).group_color(theme.title)),
         )
-        .child(line(item.words, type_::LABEL, ink).group_color(theme.title))
+        // A number in the words can come and go, and has its room at once.
+        .child(
+            line(item.words, type_::LABEL, ink)
+                .group_color(theme.title)
+                .instant_changes(),
+        )
         .children(mark)
     });
     rune::row()

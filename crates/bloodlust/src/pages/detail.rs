@@ -118,7 +118,7 @@ fn about(state: &State, look: &Look, download: &Download) -> El {
         space::ROSE.min(room),
     );
     let share = uncut("", type_::NUMBER, theme.title).live_text_reflow(&own.percent);
-    let share = over_all().center().inert().child(share);
+    let share = over_all().instant_changes().center().inert().child(share);
     let window = rune::row()
         .w_full()
         .justify_center()
@@ -130,6 +130,7 @@ fn about(state: &State, look: &Look, download: &Download) -> El {
     };
     let live = |name, text| {
         let value = uncut("", type_::BODY, theme.ink).live_text_reflow(text);
+        let value = value.instant_changes();
         fact_of(look, name, value).key(format!("detail/{name}"))
     };
     let runs = download.status == Status::Running;
@@ -147,10 +148,11 @@ fn about(state: &State, look: &Look, download: &Download) -> El {
         .iter()
         .filter(|detail| detail.id == download.id);
     let log = detail
-        .flat_map(|detail| detail.log.iter().rev())
-        .map(|said| {
+        .flat_map(|detail| detail.log.iter().enumerate().rev())
+        .map(|(nth, said)| {
             let at = LocalTime::at(said.at);
             beside(space::GAP)
+                .key(nth.to_string())
                 .w_full()
                 .items_start()
                 .child(uncut(

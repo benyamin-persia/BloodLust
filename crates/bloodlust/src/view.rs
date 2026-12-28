@@ -68,7 +68,7 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .children(places),
         )
         .children((!whole && narrow).then(|| foot(state, look)))
-        .child(frame(look, "BloodLust", framed, buttons))
+        .child(frame(look, "BloodLust", framed, buttons).key("frame"))
         .children(alive.then(|| over(state, look, cx)).into_iter().flatten())
         .on_key(commands::last)
         .on_paste(|state: &mut State, text: &str, _: &mut Tx| state.offer(Via::Clipboard, text))

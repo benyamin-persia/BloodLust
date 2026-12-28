@@ -184,8 +184,10 @@ impl<'a> Made<'a> {
             .child(self.along(EMPTY).clip_soft(0.0).child(self.bed()))
             .child(rail)
             .children(self.blade.measured.then_some(marks))
+            // The marks before it come as soon as the size is known.
             .child(
                 self.piece(TIP)
+                    .key("tip")
                     .pin(None, Some(self.top(TIP)), Some(0.0), None),
             )
     }
