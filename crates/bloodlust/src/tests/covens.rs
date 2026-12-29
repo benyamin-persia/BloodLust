@@ -1,6 +1,6 @@
 //! The queues, against what the core makes of them.
 
-use bloodlust_link::protocol::{Event, Msg, Queue};
+use bloodlust_link::protocol::{Download, Event, Msg, Queue};
 use rune::{Key, Mods};
 
 use super::hands::Hands;
@@ -13,7 +13,7 @@ impl Hands {
     }
 
     /// Does what the core does with a queue that is saved or removed.
-    fn answer(&mut self, sent: &[Msg]) {
+    pub(super) fn answer(&mut self, sent: &[Msg]) {
         let mut queues = self.queues().to_vec();
         for msg in sent {
             match msg {
@@ -50,10 +50,10 @@ impl Hands {
 #[test]
 fn a_queue_is_stopped_and_started() {
     let mut hands = Hands::on("covens", WIDE);
-    hands.press("covens/stop");
+    hands.press("covens/turn");
     assert_eq!(hands.sent(), [Msg::StopQueue { id: 1 }]);
     hands.press("coven/2");
-    hands.press("covens/start");
+    hands.press("covens/turn");
     assert_eq!(hands.sent(), [Msg::StartQueue { id: 2 }]);
 }
 
@@ -173,4 +173,102 @@ fn keys_reach_nothing_that_is_not_shown() {
     hands.key(Key::Command('a'), all);
     hands.key(Key::Delete, Mods::NONE);
     assert_eq!(hands.sent(), []);
+}
+
+/// In a window with one column the rules of a queue take the place of its list. Nothing may be
+/// removed there that nobody sees.
+#[test]
+fn keys_do_nothing_to_a_list_behind_the_rules() {
+    let all = Mods {
+        cmd: true,
+        ..Mods::NONE
+    };
+    let mut hands = Hands::on("covens-rules", (900.0, 800.0));
+    assert!(!hands.has("row/2"));
+    hands.key(Key::Command('a'), all);
+    hands.key(Key::Down, Mods::NONE);
+    hands.key(Key::Delete, Mods::NONE);
+    assert_eq!(hands.sent(), []);
+    assert_eq!(hands.0.state.selection.len(), 0);
+}
+
+#[test]
+fn another_queue_is_seen_from_its_top() {
+    let mut hands = Hands::on("covens-many", WIDE);
+    hands.0.update(|state, _| {
+        let all = state.core.downloads.values().filter(|own| own.id > 1000);
+        let changed = all.map(|own| Download {
+            queue: Some(2),
+            ..(**own).clone()
+        });
+        let (changed, gone) = (changed.collect(), Vec::new());
+        state.apply(Event::Downloads { changed, gone });
+    });
+    hands.pass();
+    hands.key(Key::End, Mods::NONE);
+    hands.press("coven/2");
+    let first = hands.0.state.list.shown()[0];
+    assert!(hands.has(&format!("row/{first}")));
+}
+
+/// A time that somebody wrote need not lie on a step of the dial.
+#[test]
+fn a_hand_that_is_only_touched_stays_where_it_is() {
+    let mut hands = Hands::on("covens", WIDE);
+    hands.write("covens/1/from", "21:33");
+    hands.enter();
+    let from = |hands: &Hands| hands.queues()[0].schedule.from;
+    assert_eq!(from(&hands), 21 * 60 + 33);
+    hands.press("covens/dial/from");
+    assert_eq!(from(&hands), 21 * 60 + 33);
+    hands.drag(
+        "covens/dial/from",
+        &[[0.0, 0.0], [20.0, -20.0], [40.0, -40.0]],
+    );
+    assert_eq!(from(&hands) % 5, 0);
+}
+
+/// There the whole page scrolls, and what is below its head has a height of its own.
+#[test]
+fn a_low_window_has_room_for_what_is_in_a_queue() {
+    for (scene, key) in [
+        ("covens", "row/3"),
+        ("covens-rules", "covens/dial"),
+        ("covens-empty", "covens/new"),
+    ] {
+        for size in [(480.0, 420.0), (900.0, 540.0), (1280.0, 540.0)] {
+            let mut hands = Hands::on(scene, size);
+            hands.0.wheel(size.0 * 0.5, 300.0, -2_000.0);
+            hands.pass();
+            let all = hands.0.elements();
+            let own = all.iter().find(|el| el.key.as_deref() == Some(key));
+            let seen = own.map_or(0.0, |el| el.visible[3]);
+            assert!(seen > 30.0, "{scene} {size:?}: {seen}");
+        }
+    }
+}
+
+/// Else a second press on Return would be for the first download of the queue.
+#[test]
+fn the_keys_stay_on_the_button_that_stops_and_starts() {
+    let mut hands = Hands::on("covens", WIDE);
+    let there = |hands: &Hands| {
+        let all = hands.0.elements();
+        let own = all.iter().find(|el| el.focused);
+        own.and_then(|el| el.label.clone())
+    };
+    while there(&hands).as_deref() != Some("Stop") {
+        hands.key(Key::Tab, Mods::NONE);
+    }
+    hands.enter();
+    assert_eq!(hands.sent(), [Msg::StopQueue { id: 1 }]);
+    hands.0.update(|state, _| {
+        let mut queues = state.core.queues.to_vec();
+        queues[0].running = false;
+        state.apply(Event::Queues(queues));
+    });
+    hands.pass();
+    assert_eq!(there(&hands).as_deref(), Some("Start"));
+    hands.enter();
+    assert_eq!(hands.sent(), [Msg::StartQueue { id: 1 }]);
 }

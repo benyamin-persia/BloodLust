@@ -45,6 +45,12 @@ impl Sight {
             0.0
         }
     }
+
+    /// What is `long` on the display, as `pour` wants to know it. A level glides only where blood
+    /// flows by itself. Without a graphics card every picture of it costs too much.
+    fn glide(self, long: f32) -> f32 {
+        if self.flows { long } else { 0.0 }
+    }
 }
 
 /// A text that changes without a view.
@@ -109,7 +115,7 @@ impl Move {
         new
     }
 
-    /// `long` is how many pixels a whole blade has.
+    /// `long` is how many pixels a whole blade glides over.
     fn set(&self, download: &Download, beat: Option<&Beat>, units: Units, long: f32) {
         let done = download.done;
         // The core's guess for a stream is only in the beat.
@@ -118,6 +124,8 @@ impl Move {
         let share = match size {
             _ if finished => 1.0,
             Some(size) => figures::share(done, size),
+            // A stream that stands still is where its last beat has seen it.
+            None if done > 0 => self.share.get(),
             None => 0.0,
         };
         pour(&self.share, share, (share - self.share.get()) * long);
@@ -128,8 +136,8 @@ impl Move {
             None => "Unknown size".to_owned(),
         });
         self.percent.set(match size {
-            Some(_) => figures::percent(share),
-            None => String::new(),
+            None if share <= 0.0 => String::new(),
+            _ => figures::percent(share),
         });
         let beat = beat.filter(|_| download.status == Status::Running);
         self.speed
@@ -251,8 +259,13 @@ impl Moves {
     /// The download has changed in another way than by a pulse.
     pub(crate) fn change(&self, download: &Download, units: Units) {
         if let Some(row) = self.rows.borrow().get(&download.id) {
-            let long = self.sight.get().long;
-            row.set(download, self.beat(download.id), units, long);
+            let sight = self.sight.get();
+            row.set(
+                download,
+                self.beat(download.id),
+                units,
+                sight.glide(sight.long),
+            );
         }
     }
 
@@ -275,12 +288,12 @@ impl Moves {
         let rows = self.rows.borrow();
         for id in before.iter().chain(&self.beats).map(|beat| beat.id) {
             if let (Some(row), Some(download)) = (rows.get(&id), downloads.get(&id)) {
-                row.set(download, self.beat(id), units, sight.long);
+                row.set(download, self.beat(id), units, sight.glide(sight.long));
             }
         }
         drop(rows);
         self.tide.pass(sight.beat(pulse.running > 0));
-        self.flow.pulse(pulse, units, sight.high);
+        self.flow.pulse(pulse, units, sight.glide(sight.high));
     }
 
     /// Another one is in the panel. Until the core has sent its parts it is shown as one.
@@ -323,9 +336,10 @@ impl Moves {
         downloads: &HashMap<Id, Arc<Download>>,
         units: Units,
     ) {
+        let sight = self.sight.get();
         for (id, row) in self.rows.borrow().iter() {
             if let Some(download) = downloads.get(id) {
-                row.set(download, self.beat(*id), units, self.sight.get().long);
+                row.set(download, self.beat(*id), units, sight.glide(sight.long));
             }
         }
         self.flow.write(pulse, units);
@@ -470,8 +484,17 @@ mod tests {
             beats: vec![beat(1, 250, Some(1000))],
             ..Pulse::default()
         };
-        moves.pulse(&pulse, &all(download(1, 250, None)), UNITS);
+        let all = all(download(1, 250, None));
+        moves.pulse(&pulse, &all, UNITS);
         assert!((row.share.get() - 0.25).abs() < 1e-6);
+
+        // Paused or stalled there is no beat of it, and it has come as far as before.
+        moves.pulse(&Pulse::default(), &all, UNITS);
+        assert!((row.share.get() - 0.25).abs() < 1e-6);
+        assert_eq!(&*row.percent.text.get(), "25 %");
+        // From the start again.
+        moves.change(&download(1, 0, None), UNITS);
+        assert!(row.share.get().abs() < 1e-6 && row.percent.text.get().is_empty());
     }
 
     #[test]

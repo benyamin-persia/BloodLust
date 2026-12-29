@@ -1,5 +1,7 @@
 // What a person has set, and what holds until then.
 
+import { hostOf } from "./rules.js";
+
 export const DEFAULTS = Object.freeze({
 	port: 17866,
 	key: "",
@@ -27,8 +29,10 @@ export function readEndings(text) {
 
 /** Hosts, one after another, also written as whole addresses or with a star. */
 export function readSites(text) {
-	const words = text.toLowerCase().split(/[\s,;]+/);
-	return unique(words.map((word) => word.replace(/^[a-z]+:\/\//, "").replace(/^(\*\.)+/, "").replace(/[/:?#].*$/, "")));
+	const words = text.split(/[\s,;]+/);
+	const bare = words.map((word) => word.replace(/^[a-z]+:\/\//i, "").replace(/^(\*\.)+/, ""));
+	// Browsers spell letters such as `ü`, and large ones, in their own way, and compare with that.
+	return unique(bare.map((word) => hostOf(`http://${word}`)));
 }
 
 /** The key as BloodLust shows it, or `port:key` in one. */

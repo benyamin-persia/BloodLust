@@ -77,6 +77,16 @@ pub(crate) enum Menu {
     Setting(Choice),
 }
 
+impl Menu {
+    /// Whether it hangs in the dialog for new links.
+    pub(crate) fn is_of_offer(&self) -> bool {
+        matches!(
+            self,
+            Self::OfferQueue | Self::OfferCategory | Self::Quality(_)
+        )
+    }
+}
+
 pub(crate) struct State {
     /// All that passes by itself is timed from here.
     born: Instant,
@@ -226,6 +236,8 @@ impl State {
     /// Starts the core again after it stopped. It tells everything anew.
     pub(crate) fn restart(&mut self) {
         self.dead = None;
+        // What it has not answered it never will.
+        self.told = Told::default();
         let gone: Vec<Id> = self.core.downloads.keys().copied().collect();
         // They come again, so a dialog about one of them stays.
         self.take_in(Vec::new(), gone);
@@ -333,6 +345,7 @@ impl State {
 
     /// Changes the settings as something is dragged. The core hears of it when that is done.
     pub(crate) fn try_out(&mut self, change: impl FnOnce(&mut Settings), done: bool) {
+        let units = self.units();
         let Some(settings) = &mut self.core.settings else {
             return;
         };
@@ -342,6 +355,7 @@ impl State {
             self.told.say(settings.clone());
             self.send(Msg::SetSettings(settings));
         }
+        self.rewrite_texts(units);
     }
 
     /// Sorts by this, or the other way round when it does already.
@@ -539,8 +553,9 @@ impl State {
             // The answer to what has been changed once more since.
             Event::Settings(settings) if self.told.is_old(&settings) => false,
             Event::Settings(settings) => {
-                let old = self.core.settings.clone();
+                let (old, before) = (self.core.settings.clone(), self.units());
                 self.core.apply(Event::Settings(settings));
+                self.rewrite_texts(before);
                 self.settle(old.as_deref());
                 let pulse = Arc::clone(&self.core.pulse);
                 let units = self.units();
@@ -593,6 +608,7 @@ impl State {
 
     /// Asks first when a person ends it while something runs. The system is never held up.
     pub(crate) fn may_quit(&mut self, reason: QuitReason, _: &mut Tx) -> QuitResponse {
+        self.leave_fields();
         // Not the pulse: the last one still counts what has just finished.
         let busy = self.list.total().of(Filter::Running) > 0;
         if reason != QuitReason::User || !busy || self.dead.is_some() {

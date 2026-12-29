@@ -17,7 +17,7 @@ use super::blades;
 use super::nothing::nothing;
 use crate::app::{self, Page, State};
 use crate::dialogs::Ask;
-use crate::figures::{self, clock};
+use crate::figures::{self, Units, clock};
 use crate::list::Filter;
 use crate::{menu, words};
 use texts::{Texts, Wrong};
@@ -61,6 +61,11 @@ pub(crate) struct Covens {
 impl Covens {
     pub(crate) fn open(&self) -> Option<Id> {
         self.open
+    }
+
+    /// Whether what is in the open queue is on the screen, and not only its rules.
+    pub(crate) fn shows_list(&self, look: &Look) -> bool {
+        look.breadth() == Breadth::Wide || !self.rules
     }
 
     /// For the scenes, as if somebody had pressed the part and written in the fields.
@@ -150,7 +155,7 @@ impl State {
     }
 
     /// Takes what is written in the fields. What cannot be stays there to be put right.
-    fn keep_texts(&mut self) {
+    pub(crate) fn keep_texts(&mut self) {
         let units = self.units();
         let Some(mut queue) = self.queue().cloned() else {
             return;
@@ -161,6 +166,17 @@ impl State {
             self.change_queue(|queue| *queue = new, true);
         }
         self.covens.texts.tidy(&queue, &wrong, units);
+    }
+
+    /// Numbers were written `before` in another way. Read in the new one, a limit that nobody has
+    /// touched would be another limit.
+    pub(crate) fn rewrite_texts(&mut self, before: Units) {
+        let units = self.units();
+        if units != before
+            && let Some(queue) = self.queue().cloned()
+        {
+            self.covens.texts.tidy(&queue, &[], units);
+        }
     }
 
     fn make_queue(&mut self, tx: &mut Tx) {
@@ -232,10 +248,10 @@ pub(crate) fn view(state: &State, look: &Look) -> El {
         let page = page
             .child(standing(state, look, queue))
             .child(parts(state, look, queue));
-        let body = if state.covens.rules {
-            rules(state, look, queue)
-        } else {
+        let body = if state.covens.shows_list(look) {
             content(state, look, queue)
+        } else {
+            rules(state, look, queue)
         };
         (page, body)
     };
@@ -244,7 +260,7 @@ pub(crate) fn view(state: &State, look: &Look) -> El {
 
 fn with_body(look: &Look, page: El, body: El) -> El {
     if look.height < LOW {
-        let body = body.h(LEAST).grow(0.0).shrink_by(0.0);
+        let body = body.grow(0.0).shrink_by(0.0).flex_basis(LEAST);
         scrolling(page.child(body).key("covens/low"))
     } else {
         page.child(body.grow(1.0).min_h(0.0))
@@ -351,11 +367,11 @@ fn standing(state: &State, look: &Look, queue: &Queue) -> El {
         .child(line(&*hours, type_::SECOND, theme.ink_soft).help_when_truncated(&*hours));
     let told = menu::bar(state, look).unwrap_or(told);
     let button = if queue.running {
-        Button::second(look, "covens/stop", "Stop")
+        Button::second(look, "covens/turn", "Stop")
             .with(Sign::Pause)
             .on_press(move |state: &mut State| state.send(Msg::StopQueue { id }))
     } else {
-        Button::main(look, "covens/start", "Start")
+        Button::main(look, "covens/turn", "Start")
             .with(Sign::Play)
             .on_press(move |state: &mut State| state.send(Msg::StartQueue { id }))
     };

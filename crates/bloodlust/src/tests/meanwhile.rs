@@ -9,7 +9,7 @@ use rune::{Key, Mods, QuitReason, RenderTier, Tx};
 
 use super::hands::Hands;
 use super::{nothing_runs, settle};
-use crate::app::{Page, State};
+use crate::app::{Menu, Page, State};
 use crate::bridge::{Dead, Incoming};
 use crate::dialogs::{Ask, site};
 use crate::keys::Command;
@@ -457,6 +457,27 @@ fn nothing_flows_by_itself_without_a_graphics_card_or_with_nobody_there() {
     }
 }
 
+/// A small file fills in steps that a person sees. Said twice they still glide, as the core tells of
+/// the pulse and of the download.
+#[test]
+fn a_bar_glides_where_a_graphics_card_draws_it_and_else_takes_its_step_at_once() {
+    let glides = |tier| {
+        let mut hands = Hands::on("hunt", LARGE);
+        hands.0.set_render_tier(Some(tier));
+        hands.0.window_focus(true);
+        settle(&mut hands.0);
+        let mut pulse = (*hands.0.state.core.pulse).clone();
+        for beat in &mut pulse.beats {
+            beat.done += beat.size.unwrap_or(1 << 30) / 20;
+        }
+        hear(&hands, Event::Pulse(pulse.clone()));
+        hear(&hands, Event::Pulse(pulse));
+        (0..60).filter(|_| hands.0.frame(SHORT)).count() > 5
+    };
+    assert!(glides(RenderTier::HardwareGpu));
+    assert!(!glides(RenderTier::SoftwareCpu));
+}
+
 /// Numbers come several times a second, and go straight to what shows them.
 #[test]
 fn a_pulse_with_other_counts_draws_no_more_frames_than_one_without() {
@@ -475,4 +496,67 @@ fn a_pulse_with_other_counts_draws_no_more_frames_than_one_without() {
     };
     // The one frame that the words need.
     assert!(frames(1) <= frames(0) + 1);
+}
+
+/// Its page or its dialog is gone, and nobody could close it: all keys would be dead.
+#[test]
+fn a_menu_goes_with_what_it_hangs_in() {
+    type Way = fn(&mut State, &mut Tx);
+    let ways: [(&str, Way); 2] = [
+        // Somebody clicks on a message of the desktop.
+        ("covens-after", |state, tx| state.show(3, tx)),
+        ("offer", |state, _| {
+            state.menu = Some(Menu::OfferQueue);
+            state.apply(Event::Draft(None));
+        }),
+    ];
+    for (scene, way) in ways {
+        let mut hands = Hands::on(scene, LARGE);
+        hands.0.update(way);
+        hands.pass();
+        hands.sent();
+        hands.key(
+            Key::Command('p'),
+            Mods {
+                cmd: true,
+                ..Mods::NONE
+            },
+        );
+        assert_eq!(hands.sent(), [Msg::PauseAll], "{scene}");
+    }
+}
+
+/// The last change is lost with the core, and the settings show what holds.
+#[test]
+fn a_change_that_the_core_never_saw_is_not_shown_after_a_restart() {
+    let mut hands = Hands::on("sanctum-downloads", LARGE);
+    let at_once = |state: &State| state.core.settings.as_ref().unwrap().downloads.at_once;
+    hands.0.update(|state, _| {
+        state.change(|settings| settings.downloads.at_once = 4);
+        let kept = (**state.core.settings.as_ref().unwrap()).clone();
+        state.apply(Event::Settings(kept.clone()));
+        state.change(|settings| settings.downloads.at_once = 5);
+        state.restart();
+        state.apply(Event::Settings(kept));
+    });
+    assert_eq!(at_once(&hands.0.state), 4);
+}
+
+#[test]
+fn the_question_before_the_end_knows_that_the_last_one_has_ended() {
+    let mut hands = Hands::on("quit", LARGE);
+    let says = |hands: &Hands, words: &str| {
+        let all = hands.0.elements();
+        all.iter()
+            .any(|el| el.text.as_deref().is_some_and(|own| own.contains(words)))
+    };
+    assert!(says(&hands, "3 downloads are running."));
+    hands.0.update(|state, _| {
+        let gone = state.core.downloads.keys().copied().collect();
+        let changed = Vec::new();
+        state.apply(Event::Downloads { changed, gone });
+    });
+    hands.pass();
+    assert!(!says(&hands, "0 downloads"));
+    assert!(says(&hands, "Nothing is running any more."));
 }

@@ -25,6 +25,7 @@ const MENU = [
 export function start(api, fetch = undefined) {
 	const found = new Found(api);
 	let heldUntil = 0;
+	let noted = Promise.resolve();
 
 	api.runtime.onInstalled.addListener(async ({ reason }) => {
 		await api.contextMenus.removeAll();
@@ -39,7 +40,8 @@ export function start(api, fetch = undefined) {
 
 	api.webRequest.onBeforeRequest.addListener(
 		({ method, url }) => {
-			if (method !== "GET") notePosted(api, url);
+			// One after another, so that each sees what the one before has written.
+			if (method !== "GET") noted = noted.then(() => notePosted(api, url)).catch(() => {});
 		},
 		{ urls: EVERYWHERE, types: ["main_frame", "sub_frame", "other"] },
 	);
@@ -59,6 +61,7 @@ export function start(api, fetch = undefined) {
 	/** Hands a download over that the browser has begun. True when BloodLust has it now. */
 	const takeOver = async (item) => {
 		const settings = await load(api);
+		await noted;
 		const { posted = [] } = await api.storage.session.get("posted");
 		const link = item.finalUrl || item.url;
 		const reason = staysFor(item, settings, {
