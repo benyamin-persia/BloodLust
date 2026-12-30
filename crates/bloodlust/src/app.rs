@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use bloodlust_art::{Around, Hand, Look};
 use bloodlust_host::door::Knock;
 use bloodlust_link::State as Core;
-use bloodlust_link::protocol::{Download, Event, Id, Link, Msg, Pulse, Settings};
+use bloodlust_link::protocol::{Download, Event, Id, Msg, Pulse, Settings};
 use rune::{QuitReason, QuitResponse, TextEdit, Tx};
 
 use crate::args;
@@ -130,8 +130,8 @@ pub(crate) struct State {
     pub(crate) form: Option<Form>,
     /// What is behind the link in it.
     pub(crate) peek: Option<Peek>,
-    /// The links that a browser has sent last, with what it would have sent for them.
-    pub(crate) brought: Vec<Link>,
+    /// How often somebody has looked behind a link.
+    pub(crate) peeks: u64,
     /// A queue that somebody wanted for the links in the dialog, and that is not there.
     pub(crate) missed: Option<String>,
     pub(crate) covens: Covens,
@@ -186,7 +186,7 @@ impl State {
             sanctum: Sanctum::default(),
             form: None,
             peek: None,
-            brought: Vec::new(),
+            peeks: 0,
             missed: None,
             covens: Covens::default(),
             familiar: Familiar::default(),
@@ -442,6 +442,10 @@ impl State {
                 Incoming::Answered(call) => {
                     self.keyring.answered(call);
                     false
+                }
+                Incoming::Inside(number, files) => {
+                    self.peeked(number, files);
+                    true
                 }
                 Incoming::Leave => {
                     tx.quit();

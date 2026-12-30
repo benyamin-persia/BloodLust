@@ -3,19 +3,21 @@
 use bloodlust_art::widgets::{Button, below, beside, line, spinner};
 use bloodlust_art::{Look, Sign, space, type_};
 use bloodlust_host::Inside;
-use bloodlust_link::protocol::{DraftItem, Header, Link, Request};
+use bloodlust_link::protocol::{DraftItem, Msg};
 use rune::{El, ScrollSpec};
 
 use crate::app::State;
-use crate::{figures, window};
+use crate::figures;
 
 /// Rows of a zip that are seen at once.
 const SEEN: usize = 6;
 
 #[derive(Debug, Default)]
 pub(crate) struct Peek {
-    /// The link that it is about.
-    url: String,
+    /// The link of the draft that it is about.
+    key: u32,
+    /// Which question it was.
+    number: u64,
     found: Found,
 }
 
@@ -31,9 +33,10 @@ enum Found {
 #[cfg(any(test, feature = "snap"))]
 impl Peek {
     /// A zip that somebody has looked into.
-    pub(crate) fn into_zip(url: &str, files: Vec<Inside>) -> Self {
+    pub(crate) fn into_zip(key: u32, files: Vec<Inside>) -> Self {
         Self {
-            url: url.to_owned(),
+            key,
+            number: 0,
             found: Found::Files(files),
         }
     }
@@ -47,68 +50,24 @@ fn is_zip(item: &DraftItem) -> bool {
 }
 
 impl State {
-    /// Asks as the browser has asked, when the link came from there.
-    fn request_for(&self, url: &str) -> Request {
-        let brought = self.brought.iter().find(|link| link.url == url);
-        let mut request = brought.cloned().map_or_else(
-            || Request {
-                url: url.to_owned(),
-                ..Request::default()
-            },
-            request_of,
-        );
-        if let Some(draft) = self.core.draft.as_ref() {
-            request.user.clone_from(&draft.user);
-        }
-        if let Some(form) = self.form.as_ref() {
-            request.password.clone_from(&form.password.text);
-        }
-        request
+    /// Looks into the zip behind this link of the draft.
+    fn peek(&mut self, key: u32) {
+        self.peeks += 1;
+        let number = self.peeks;
+        let found = Found::Looking;
+        self.peek = Some(Peek { key, number, found });
+        self.send(Msg::LookInside { number, key });
     }
 
-    /// Looks into the zip behind this link.
-    fn peek(&mut self, url: &str) {
-        let request = self.request_for(url);
-        let about = url.to_owned();
-        self.start_peek(url);
-        if let Some(bridge) = &self.bridge {
-            bridge.look_inside(request, move |files| {
-                window::update(move |state, _| {
-                    let found = match files {
-                        Some(files) if files.is_empty() => Found::Nothing("This zip is empty."),
-                        Some(files) => Found::Files(files),
-                        None => Found::Nothing("The server does not let us look into this zip."),
-                    };
-                    state.peeked(&about, found);
-                });
-            });
+    /// The answer to one question. Another one may have been asked since.
+    pub(crate) fn peeked(&mut self, number: u64, files: Option<Vec<Inside>>) {
+        if let Some(own) = self.peek.as_mut().filter(|own| own.number == number) {
+            own.found = match files {
+                Some(files) if files.is_empty() => Found::Nothing("This zip is empty."),
+                Some(files) => Found::Files(files),
+                None => Found::Nothing("This zip cannot be looked into."),
+            };
         }
-    }
-
-    fn start_peek(&mut self, url: &str) {
-        self.peek = Some(Peek {
-            url: url.to_owned(),
-            found: Found::Looking,
-        });
-    }
-
-    fn peeked(&mut self, url: &str, found: Found) {
-        if let Some(own) = self.peek.as_mut().filter(|own| own.url == url) {
-            own.found = found;
-        }
-    }
-}
-
-/// What the browser would send along for this link.
-fn request_of(link: Link) -> Request {
-    let is_agent = |own: &Header| own.name.eq_ignore_ascii_case("user-agent");
-    let (agent, headers): (Vec<Header>, Vec<Header>) = link.headers.into_iter().partition(is_agent);
-    Request {
-        url: link.url,
-        headers,
-        user_agent: agent.into_iter().next().unwrap_or_default().value,
-        referrer: link.page,
-        ..Request::default()
     }
 }
 
@@ -117,7 +76,7 @@ pub(crate) fn view(state: &State, look: &Look, item: &DraftItem) -> Option<El> {
     if item.looking || !is_zip(item) {
         return None;
     }
-    let peek = state.peek.as_ref().filter(|own| own.url == item.url);
+    let peek = state.peek.as_ref().filter(|own| own.key == item.key);
     let whole = below(space::TIGHT).w_full().key("offer/peek");
     Some(match peek.map(|own| &own.found) {
         None => whole.child(way(look, item)),
@@ -135,10 +94,10 @@ pub(crate) fn view(state: &State, look: &Look, item: &DraftItem) -> Option<El> {
 }
 
 fn way(look: &Look, item: &DraftItem) -> El {
-    let url = item.url.clone();
+    let key = item.key;
     let button = Button::quiet(look, "peek/zip", "See what is inside")
         .with(Sign::Search)
-        .on_press(move |state: &mut State| state.peek(&url));
+        .on_press(move |state: &mut State| state.peek(key));
     rune::row().ml(-space::GAP).child(button)
 }
 

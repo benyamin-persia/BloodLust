@@ -28,6 +28,7 @@
 {"editDraft":"lookAgain"}
 {"acceptDraft":{"start":"now"}}
 {"acceptDraft":{"start":"later"}}
+{"lookInside":{"number":4,"key":3}}
 "closeDraft"
 {"resume":{"ids":[1,2]}}
 {"pause":{"ids":[]}}

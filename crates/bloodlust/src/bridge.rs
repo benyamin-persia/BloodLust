@@ -8,13 +8,13 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use bloodlust_host::door::{Door, Knock};
 use bloodlust_host::system::Folders;
 use bloodlust_host::{Host, Inside};
 use bloodlust_link::protocol::{
-    After, Browser, Event, Hello, HostCall, HostReply, Id, Msg, Notice, NoticeAction, Request, Tone,
+    After, Browser, Event, Hello, HostCall, HostReply, Id, Msg, Notice, NoticeAction, Tone,
 };
 use bloodlust_link::{Core, Death, Output, Voice, find_core};
 use rune::{LocalTime, Waker};
@@ -38,6 +38,8 @@ pub(crate) enum Incoming {
     Asked(Id),
     /// The answer to that call is there.
     Answered(Id),
+    /// What is in the zip that was asked for under this number, or nothing when nobody can tell.
+    Inside(u64, Option<Vec<Inside>>),
     /// Everything is done, and the person wanted the program to end then.
     Leave,
 }
@@ -67,8 +69,6 @@ pub(crate) struct Live {
     inbox: Arc<Inbox>,
     folders: Result<Folders, String>,
     core: RefCell<Option<Core>>,
-    /// That of the core. It ends with it.
-    host: RefCell<Weak<Host>>,
     door: Option<Door>,
     /// What the door for browsers is open with now.
     browser: RefCell<Option<Browser>>,
@@ -93,7 +93,6 @@ impl Bridge {
             inbox,
             folders,
             core: RefCell::new(None),
-            host: RefCell::default(),
             door,
             browser: RefCell::new(None),
         };
@@ -139,24 +138,6 @@ impl Bridge {
         match self {
             Self::Live(live) => lock(&live.inbox.items).pop_front(),
             Self::Off(off) => off.heard.borrow_mut().pop_front(),
-        }
-    }
-
-    /// See [`Host::look_inside`].
-    pub(crate) fn look_inside(
-        &self,
-        request: Request,
-        reply: impl FnOnce(Option<Vec<Inside>>) + Send + 'static,
-    ) {
-        if let Some(host) = self.host() {
-            host.look_inside(request, reply);
-        }
-    }
-
-    fn host(&self) -> Option<Arc<Host>> {
-        match self {
-            Self::Live(live) => live.host.borrow().upgrade(),
-            Self::Off(_) => None,
         }
     }
 
@@ -218,15 +199,12 @@ impl Live {
         // there first, and nothing is reported before there was work.
         let voice: Arc<OnceLock<Voice>> = Arc::default();
         let reports = Arc::clone(&voice);
-        let host = Arc::new(
-            Host::start(&folders.data, move |report| {
-                if let Some(voice) = reports.get() {
-                    voice.send(Msg::Vein(report));
-                }
-            })
-            .map_err(|error| format!("The network could not be set up: {error}."))?,
-        );
-        self.host.replace(Arc::downgrade(&host));
+        let host = Host::start(&folders.data, move |report| {
+            if let Some(voice) = reports.get() {
+                voice.send(Msg::Vein(report));
+            }
+        })
+        .map_err(|error| format!("The network could not be set up: {error}."))?;
         let inbox = Arc::clone(&self.inbox);
         let answers = Arc::clone(&voice);
         let core = Core::start(&path, hello(folders), move |output| match output {
@@ -238,6 +216,12 @@ impl Live {
                 if let HostCall::Leave { after: After::Quit } = call {
                     answer(HostReply::Done);
                     inbox.put(Incoming::Leave);
+                } else if let HostCall::LookInside { number, request } = call {
+                    let inbox = Arc::clone(&inbox);
+                    host.look_inside(request, move |files| {
+                        inbox.put(Incoming::Inside(number, files));
+                    });
+                    answer(HostReply::Done);
                 } else if Keyring::is_for(&call) {
                     host.call(call, watched(&inbox, id, answer));
                 } else {

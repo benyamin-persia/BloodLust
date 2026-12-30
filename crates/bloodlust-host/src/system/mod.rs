@@ -47,6 +47,7 @@ pub(crate) fn call(call: HostCall) -> Result<HostReply> {
         HostCall::Look { .. }
         | HostCall::Text { .. }
         | HostCall::Bytes { .. }
+        | HostCall::LookInside { .. }
         | HostCall::Keep { .. }
         | HostCall::Recall { .. } => Err(trouble(TroubleKind::Unable, "that is for the host")),
     }
