@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+The window:
+
+- The menu of the chosen downloads saves their links to a file, and the dialog for new links opens such a
+  file.
+
 ## 1.0.1 (2026-12-29)
 
 Only repairs.
