@@ -24,7 +24,7 @@ pub use self::folders::Folders;
 pub(crate) use self::folders::config_dir;
 #[cfg(windows)]
 pub(crate) use self::folders::wide_text;
-pub use self::front::to_the_top;
+pub use self::front::{middle_of_screen, to_the_top};
 pub(crate) use self::keyring::Keyring;
 use crate::trouble::{Result, disk, trouble};
 
