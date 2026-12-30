@@ -25,6 +25,15 @@ function Test-App($folder, $more = @()) {
   if ($process.ExitCode -ne 0) { Fail "$app --self-test $more ended with $($process.ExitCode)" }
 }
 
+# The taskbar, shortcuts and the list of apps take the icon from the program.
+Add-Type -Namespace Win32 -Name Shell -MemberDefinition @'
+[DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+public static extern uint ExtractIconEx(string file, int index, IntPtr[] large, IntPtr[] small, uint count);
+'@
+function Test-Icon($app) {
+  if ([Win32.Shell]::ExtractIconEx($app, -1, $null, $null, 0) -ne 1) { Fail "$app has no icon" }
+}
+
 # Windows gives a window program no console, so it has to find the one that it was started from.
 function Test-Words($app) {
   $piped = & $app --version | Out-String
@@ -95,6 +104,7 @@ Invoke-And-Wait $setup '/S'
 Test-App $user
 Test-App $user 'window'
 Test-Words "$user\bloodlust.exe"
+Test-Icon "$user\bloodlust.exe"
 $entry = Get-ItemProperty $listed
 if ("BloodLust_$($entry.DisplayVersion)_x64-setup.exe" -ne (Split-Path $setup -Leaf)) { Fail "Windows lists version $($entry.DisplayVersion)" }
 
