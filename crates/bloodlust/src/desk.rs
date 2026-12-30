@@ -10,7 +10,7 @@ use bloodlust_link::protocol::{Category, Download, Id, Settings, Status, Tone, V
 use rune::{ClipboardContent, CloseResponse, Tx};
 
 use crate::app::State;
-use crate::args::is_web;
+use crate::args::is_link;
 use crate::figures;
 use crate::sounds;
 use crate::tray::Sign;
@@ -239,7 +239,7 @@ fn files_in<'a>(text: &'a str, categories: &[Category]) -> Vec<&'a str> {
         ending.is_some_and(|(_, ending)| known(ending))
     };
     let words: Vec<&str> = text.split_whitespace().collect();
-    if words.iter().all(|word| is_web(word) && is_file(word)) {
+    if words.iter().all(|word| is_link(word) && is_file(word)) {
         words
     } else {
         Vec::new()

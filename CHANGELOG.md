@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Downloads:
+
+- Files on FTP servers are downloaded like all others, in several parts and with a pause.
+
 ## 1.0.1 (2026-12-29)
 
 Only repairs.

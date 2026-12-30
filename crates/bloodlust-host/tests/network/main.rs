@@ -10,6 +10,7 @@
 
 mod calls;
 mod chaos;
+mod ftp;
 mod pace;
 mod rig;
 mod server;

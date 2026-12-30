@@ -79,6 +79,7 @@ test("what cannot be loaded is no wish, and what is too much is counted", () => 
 	const wishes = (urls) => urls.map((url) => ({ url }));
 	const mixed = wishes(["https://a.org/1", "javascript:3", "blob:https://a.org/1", undefined, "https://a.org/1", "https://a.org/2"]);
 	assert.deepEqual(usable(mixed), { wishes: wishes(["https://a.org/1", "https://a.org/2"]), left: 0 });
+	assert.deepEqual(usable(wishes(["ftp://a.org/1", "sftp://a.org/1"])), { wishes: wishes(["ftp://a.org/1"]), left: 0 });
 	const many = wishes(Array.from({ length: 2003 }, (_, at) => `https://a.org/${at}`));
 	assert.deepEqual(usable([...many, ...many]), { wishes: many.slice(0, 2000), left: 3 });
 });
