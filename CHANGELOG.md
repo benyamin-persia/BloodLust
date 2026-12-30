@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Windows:
+
+- A finished file is marked as one from the network, and the virus scanner of the computer looks at it,
+  as with a browser.
+
 ## 1.0.1 (2026-12-29)
 
 Only repairs.
