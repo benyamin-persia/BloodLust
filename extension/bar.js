@@ -104,10 +104,16 @@
 		meant = video;
 		const last = asked.get(video);
 		if (last?.src === src && Date.now() < last.at + PAUSE) return;
-		asked.set(video, { src, at: Date.now() });
+		const own = { src, at: Date.now() };
+		asked.set(video, own);
 		const choices = await ask({ playing: src });
+		if (meant !== video) {
+			// Nobody has seen this answer, so whoever comes back may ask again at once.
+			if (asked.get(video) === own) asked.delete(video);
+			return;
+		}
 		// It may have gone on to something else meanwhile.
-		if (!choices?.length || meant !== video || video.currentSrc !== src) return;
+		if (!choices?.length || video.currentSrc !== src) return;
 		drop();
 		shown = { video, src, ...draw(video, choices) };
 		hideAt = Date.now() + STAYS;
