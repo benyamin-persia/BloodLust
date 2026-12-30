@@ -447,6 +447,10 @@ impl State {
                     self.peeked(number, files);
                     true
                 }
+                Incoming::Found(number, files) => {
+                    self.found_files(number, files);
+                    true
+                }
                 Incoming::Leave => {
                     tx.quit();
                     false

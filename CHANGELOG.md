@@ -5,6 +5,8 @@
 Window:
 
 - The dialog for new links can look into a zip and lists its files, before anything of it is downloaded.
+- For a link to a web page it finds the files that the page leads to, and those of the pages behind it at
+  the same site.
 
 ## 1.0.1 (2026-12-29)
 

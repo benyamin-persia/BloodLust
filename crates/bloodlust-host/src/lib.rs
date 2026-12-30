@@ -7,6 +7,7 @@
 
 pub mod awake;
 pub mod door;
+mod grab;
 mod host;
 mod http;
 mod inside;

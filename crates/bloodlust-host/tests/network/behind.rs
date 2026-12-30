@@ -1,4 +1,4 @@
-//! What is behind a link: the files in a zip.
+//! What is behind a link: the files in a zip, and those that pages lead to.
 
 use std::sync::mpsc::channel;
 use std::time::Duration;
@@ -75,4 +75,38 @@ fn a_zip_is_looked_into_without_loading_it() {
     assert_eq!(least, asked.len(), "never more than a part");
     // One that only gives all of it is left alone.
     assert_eq!(inside(server.url("/whole.zip")), None);
+}
+
+#[test]
+fn the_files_of_a_page_are_found_and_those_of_the_pages_behind_it() {
+    let server = Server::start(|asked, out| {
+        let page = match &*asked.path {
+            "/" => r#"<a href="one.zip">1</a> <a href="/more">more</a> <a href=gone>x</a>"#,
+            "/more" => r#"<a href="two.zip">2</a> <a href="one.zip">1</a> <a href="/far">far</a>"#,
+            "/far" => r#"<a href="three.zip">3</a>"#,
+            _ => {
+                out.head("404 Not Found", "Content-Length: 0")?;
+                return Ok(Then::Keep);
+            }
+        };
+        let head = format!("Content-Type: text/html\nContent-Length: {}", page.len());
+        out.head("200 OK", &head)?;
+        out.raw(page)?;
+        Ok(Then::Keep)
+    });
+    let rig = Rig::new();
+    let find = |path: &str, deep| {
+        let (tell, told) = channel();
+        let host = rig.host.as_ref().unwrap();
+        let is_file = |link: &str| link.contains(".zip");
+        host.find_files(request(server.url(path)), deep, is_file, move |found| {
+            tell.send(found).unwrap();
+        });
+        told.recv_timeout(SOON).unwrap()
+    };
+    let urls = |all: &[&str]| Some(all.iter().map(|own| server.url(own)).collect());
+    assert_eq!(find("/", false), urls(&["/one.zip"]));
+    assert_eq!(find("/", true), urls(&["/one.zip", "/two.zip"]));
+    assert_eq!(find("/far", false), urls(&["/three.zip"]));
+    assert_eq!(find("/gone", false), None);
 }

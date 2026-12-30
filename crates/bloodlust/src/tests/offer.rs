@@ -226,3 +226,23 @@ fn only_the_answer_to_the_last_question_says_what_is_in_a_zip() {
         assert!(state.peek.is_none());
     });
 }
+
+#[test]
+fn the_files_of_a_page_go_into_the_dialog() {
+    let mut hands = Hands::on("offer-page", LARGE);
+    hands.press("peek/deep");
+    let (number, key, deep) = (1, 0, true);
+    let asked = Msg::FindFiles { number, key, deep };
+    assert_eq!(last(&mut hands), Some(asked));
+    let links = ["https://example.org/a.zip", "https://example.org/b.zip"];
+    let files = links.map(str::to_owned).to_vec();
+    hands
+        .0
+        .update(|state, _| state.found_files(0, Some(Vec::new())));
+    assert!(!hands.has("peek/deep"));
+    hands.0.update(|state, _| state.found_files(1, Some(files)));
+    let Some(Msg::Offer(offer)) = last(&mut hands) else {
+        panic!("nothing was offered");
+    };
+    assert_eq!(offer.text, links.join("\n"));
+}

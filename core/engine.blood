@@ -223,7 +223,12 @@ priv fn Engine.obey(mut e: Engine, move m: Msg) {
         .EditDraft(edit) => e.edit_draft(move edit)
         .AcceptDraft { start } => e.accept_draft(start)
         .CloseDraft => e.close_draft()
-        .LookInside { number, key } => e.look_inside(number, key)
+        .LookInside { number, key } => if e.request_behind(key) is .Some(request) { e.ask(.Inside, .LookInside { number, request }) }
+        .FindFiles { number, key, deep } => if e.request_behind(key) is .Some(request) {
+            let endings: Vec<str> = []
+            for c in e.realm.categories { for x in c.extensions { endings.push(x.clone()) } }
+            e.ask(.Inside, .FindFiles { number, request, deep, endings })
+        }
         .Resume { ids } => for id in ids { e.resume(id) }
         .Pause { ids } => for id in ids { e.pause(id) }
         .ResumeAll => e.resume_all()

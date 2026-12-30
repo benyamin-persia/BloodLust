@@ -37,6 +37,13 @@ pub enum Msg {
         number: u64,
         key: u32,
     },
+    /// Find the files that the page at the item `key` leads to, answered in the same way. With `deep`
+    /// also those of the pages that it leads to at its own site.
+    FindFiles {
+        number: u64,
+        key: u32,
+        deep: bool,
+    },
 
     /// Start or go on, also after a failure.
     Resume {
@@ -888,6 +895,14 @@ pub enum HostCall {
     /// List the files in a zip without fetching it, for [`Msg::LookInside`]. The list is for the
     /// window, so it stays there, and the answer is [`HostReply::Done`].
     LookInside { number: u64, request: Request },
+    /// Find the links of a page to files with one of these endings, for [`Msg::FindFiles`]. It is
+    /// answered in the same way.
+    FindFiles {
+        number: u64,
+        request: Request,
+        deep: bool,
+        endings: Vec<String>,
+    },
     /// Free bytes of the disk that has this folder. Answered with [`HostReply::Space`].
     Space { folder: String },
     /// Put our own file into the system's trash. Another one that lies in its place by now stays:

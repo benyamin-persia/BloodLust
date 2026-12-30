@@ -81,7 +81,7 @@ pub struct World {
     /// Of a hundred things, how many go wrong.
     trouble: u64 = 0
     web: Map<str, Served> = Map.new()
-    /// What was asked for to look into a zip.
+    /// What was asked for to see what is behind a link.
     peeks: Vec<Request> = []
     /// No time passes and no lane goes on, but for a test that says so.
     frozen: bool = false
@@ -465,7 +465,7 @@ pub fn World.answer(mut w: World, move call: HostCall) -> HostReply {
             if secret.is_empty() { let _ = w.secrets.remove(name) } else { w.secrets.insert(name, secret) }
             .Done
         }
-        .LookInside { request, .. } => {
+        .LookInside { request, .. } | .FindFiles { request, .. } => {
             w.peeks.push(request)
             .Done
         }
