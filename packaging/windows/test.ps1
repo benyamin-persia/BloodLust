@@ -29,9 +29,15 @@ function Test-App($folder, $more = @()) {
 Add-Type -Namespace Win32 -Name Shell -MemberDefinition @'
 [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
 public static extern uint ExtractIconEx(string file, int index, IntPtr[] large, IntPtr[] small, uint count);
+[DllImport("user32.dll")]
+public static extern bool DestroyIcon(IntPtr icon);
 '@
 function Test-Icon($app) {
-  if ([Win32.Shell]::ExtractIconEx($app, -1, $null, $null, 0) -ne 1) { Fail "$app has no icon" }
+  # Taken out and not only counted, since a damaged one counts too.
+  $icon = [IntPtr[]]::new(1)
+  $taken = [Win32.Shell]::ExtractIconEx($app, 0, $icon, $null, 1)
+  if ($taken -ne 1 -or $icon[0] -eq [IntPtr]::Zero) { Fail "$app has no icon" }
+  [void][Win32.Shell]::DestroyIcon($icon[0])
 }
 
 # Windows gives a window program no console, so it has to find the one that it was started from.
