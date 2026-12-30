@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Downloads:
+
+- A data limit: so many gigabytes in so many hours, for all downloads together. What is left waits and
+  goes on by itself when the time is over.
+
 ## 1.0.1 (2026-12-29)
 
 Only repairs.
