@@ -13,6 +13,7 @@ mod trust;
 mod wire;
 
 use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -68,6 +69,9 @@ pub(crate) enum Part {
     All,
     From(u64, Option<u64>),
 }
+
+/// A question under way. It is on the heap, because the threads here have small stacks.
+pub(crate) type Asking<'a> = Pin<Box<dyn Future<Output = Result<Reply>> + Send + 'a>>;
 
 pub(crate) struct Reply {
     pub(crate) answer: Answer,
