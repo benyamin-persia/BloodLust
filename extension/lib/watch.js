@@ -92,7 +92,8 @@ export function start(api, fetch = undefined) {
 	const played = async ({ playing }, { tab, url }) => {
 		const { bar, key, spared } = await load(api);
 		if (!bar || !key || isSpared([hostOf(tab.url), hostOf(url)], spared)) return [];
-		return behind(await found.of(tab.id), playing);
+		// The site that a file comes from may be one to leave alone, and not the page around it.
+		return behind(await found.of(tab.id), playing).filter((one) => !isSpared([hostOf(one.url)], spared));
 	};
 	const showInBar = async (message, sender) => {
 		const list = await played(message, sender);

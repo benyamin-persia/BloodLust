@@ -61,42 +61,58 @@
 		[hidden] { display: none; }`;
 
 	const played = new Set();
-	const closed = new WeakSet();
+	/** With what they played: many sites play one film after another in the same video. */
+	const closed = new WeakMap();
 	let shown;
 	let hideAt = 0;
-	let askAgainAt = 0;
+	/** For each video what was asked about it last, and when. */
+	const asked = new WeakMap();
 
 	addEventListener("playing", ({ target }) => {
 		if (!(target instanceof HTMLVideoElement)) return;
+		played.delete(target);
 		played.add(target);
 		show(target);
 	}, true);
 	addEventListener("pointermove", (event) => {
 		if (played.size === 0) return;
 		for (const video of played) if (!video.isConnected) played.delete(video);
-		const over = [...played].find((video) => isIn(event, video.getBoundingClientRect()));
+		// Players may lie on top of each other, and the one that played last is the one that is meant.
+		const over = [...played].findLast((video) => isSeen(video) && isIn(event, video.getBoundingClientRect()));
 		if (over || event.target === shown?.host) show(over ?? shown.video);
 	}, { capture: true, passive: true });
 
+	const isSeen = (video) => video.checkVisibility({ visibilityProperty: true, opacityProperty: true });
 	const isIn = ({ clientX: x, clientY: y }, box) => x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
 
 	async function show(video) {
+		const src = video.currentSrc;
 		if (shown?.video === video) {
-			hideAt = Date.now() + STAYS;
-			return;
+			if (shown.src === src) {
+				hideAt = Date.now() + STAYS;
+				return;
+			}
+			drop();
 		}
 		const { width, height } = video.getBoundingClientRect();
 		// What repeats without a sound is a moving picture of the page.
 		const decoration = video.muted && video.loop;
-		if (closed.has(video) || decoration || width < SMALLEST.width || height < SMALLEST.height) return;
-		if (Date.now() < askAgainAt) return;
-		askAgainAt = Date.now() + PAUSE;
-		const choices = await ask({ playing: video.currentSrc });
-		if (!choices?.length) return;
-		shown?.host.remove();
-		shown = { video, ...draw(video, choices) };
+		if (closed.get(video) === src || !isSeen(video) || decoration || width < SMALLEST.width || height < SMALLEST.height) return;
+		const last = asked.get(video);
+		if (last?.src === src && Date.now() < last.at + PAUSE) return;
+		asked.set(video, { src, at: Date.now() });
+		const choices = await ask({ playing: src });
+		// It may have gone on to something else meanwhile.
+		if (!choices?.length || video.currentSrc !== src) return;
+		drop();
+		shown = { video, src, ...draw(video, choices) };
 		hideAt = Date.now() + STAYS;
 		follow(shown);
+	}
+
+	function drop() {
+		shown?.host.remove();
+		shown = undefined;
 	}
 
 	/** After an update of the extension this copy is an orphan, and nobody answers. */
@@ -109,11 +125,10 @@
 		if (shown !== bar) return;
 		const { video, host, root } = bar;
 		const box = video.getBoundingClientRect();
-		const gone = !video.isConnected || box.width === 0 || document.fullscreenElement;
+		const gone = !isSeen(video) || box.width === 0 || document.fullscreenElement;
 		if (host.matches(":hover") || root.querySelector(":focus-visible")) hideAt = Date.now() + STAYS;
 		if (gone || Date.now() > hideAt) {
-			host.remove();
-			shown = undefined;
+			drop();
 			return;
 		}
 		const right = document.documentElement.clientWidth - Math.min(box.right, document.documentElement.clientWidth);
@@ -164,9 +179,8 @@
 			list.append(row);
 		}
 		press(close, () => {
-			closed.add(video);
-			host.remove();
-			shown = undefined;
+			closed.set(video, video.currentSrc);
+			drop();
 		});
 		press(take, () => {
 			if (choices.length === 1) {

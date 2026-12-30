@@ -280,6 +280,10 @@ test("the bar over a video offers what plays there, and sends it", async () => {
 	for (const settings of [{ bar: false }, { key: "" }, { spared: ["a.org"] }, { spared: ["player.org"] }]) {
 		assert.deepEqual((await run({ playing: film.url }, { settings })).answer, []);
 	}
+	// The page may be fine while the files come from a site that is left alone.
+	const settings = { spared: ["cdn.org"] };
+	for (const playing of [film.url, blob]) assert.deepEqual((await run({ playing }, { settings })).answer, []);
+	assert.deepEqual((await run({ playing: film.url, take: film.url }, { settings })).sent, []);
 
 	const page = "https://player.org/";
 	assert.deepEqual(await run({ playing: film.url, take: film.url }), { answer: "", sent: [[film.url, "film.mp4", page]] });
