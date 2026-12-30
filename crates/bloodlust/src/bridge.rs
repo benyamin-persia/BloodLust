@@ -8,13 +8,13 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
-use bloodlust_host::Host;
 use bloodlust_host::door::{Door, Knock};
 use bloodlust_host::system::Folders;
+use bloodlust_host::{Host, Inside};
 use bloodlust_link::protocol::{
-    After, Browser, Event, Hello, HostCall, HostReply, Id, Msg, Notice, NoticeAction, Tone,
+    After, Browser, Event, Hello, HostCall, HostReply, Id, Msg, Notice, NoticeAction, Request, Tone,
 };
 use bloodlust_link::{Core, Death, Output, Voice, find_core};
 use rune::{LocalTime, Waker};
@@ -67,6 +67,8 @@ pub(crate) struct Live {
     inbox: Arc<Inbox>,
     folders: Result<Folders, String>,
     core: RefCell<Option<Core>>,
+    /// That of the core. It ends with it.
+    host: RefCell<Weak<Host>>,
     door: Option<Door>,
     /// What the door for browsers is open with now.
     browser: RefCell<Option<Browser>>,
@@ -91,6 +93,7 @@ impl Bridge {
             inbox,
             folders,
             core: RefCell::new(None),
+            host: RefCell::default(),
             door,
             browser: RefCell::new(None),
         };
@@ -136,6 +139,24 @@ impl Bridge {
         match self {
             Self::Live(live) => lock(&live.inbox.items).pop_front(),
             Self::Off(off) => off.heard.borrow_mut().pop_front(),
+        }
+    }
+
+    /// See [`Host::look_inside`].
+    pub(crate) fn look_inside(
+        &self,
+        request: Request,
+        reply: impl FnOnce(Option<Vec<Inside>>) + Send + 'static,
+    ) {
+        if let Some(host) = self.host() {
+            host.look_inside(request, reply);
+        }
+    }
+
+    fn host(&self) -> Option<Arc<Host>> {
+        match self {
+            Self::Live(live) => live.host.borrow().upgrade(),
+            Self::Off(_) => None,
         }
     }
 
@@ -197,12 +218,15 @@ impl Live {
         // there first, and nothing is reported before there was work.
         let voice: Arc<OnceLock<Voice>> = Arc::default();
         let reports = Arc::clone(&voice);
-        let host = Host::start(&folders.data, move |report| {
-            if let Some(voice) = reports.get() {
-                voice.send(Msg::Vein(report));
-            }
-        })
-        .map_err(|error| format!("The network could not be set up: {error}."))?;
+        let host = Arc::new(
+            Host::start(&folders.data, move |report| {
+                if let Some(voice) = reports.get() {
+                    voice.send(Msg::Vein(report));
+                }
+            })
+            .map_err(|error| format!("The network could not be set up: {error}."))?,
+        );
+        self.host.replace(Arc::downgrade(&host));
         let inbox = Arc::clone(&self.inbox);
         let answers = Arc::clone(&voice);
         let core = Core::start(&path, hello(folders), move |output| match output {

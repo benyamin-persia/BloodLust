@@ -13,6 +13,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Mutex;
 
 use crate::http::{Http, Part, Reply};
+use crate::inside::{self, Inside};
 use crate::system::{self, Keyring};
 use crate::trouble::{Result, trouble, unwanted};
 use crate::veins::Veins;
@@ -116,6 +117,26 @@ impl Host {
                 other => wait_for(move || system::call(other)).await,
             };
             reply(done.unwrap_or_else(HostReply::Failed));
+        });
+    }
+
+    /// Lists the files in the zip at this address and returns at once. `reply` hears of it as in
+    /// [`Self::call`], and of nothing when the server or the file does not allow it.
+    pub fn look_inside(
+        &self,
+        request: Request,
+        reply: impl FnOnce(Option<Vec<Inside>>) + Send + 'static,
+    ) {
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let http = Arc::clone(&self.http);
+        runtime.spawn(async move {
+            let found = async {
+                let size = look(&http, &request).await?.size.unwrap_or(0);
+                inside::list(&http, &request, size).await
+            };
+            reply(found.await.ok());
         });
     }
 }
