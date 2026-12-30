@@ -144,10 +144,9 @@ fn a_look_at_a_file_says_what_http_would_say() {
     assert_eq!(refused(server.url("pub/nothing")), Some(404));
     let wrong = format!("ftp://me:guess@127.0.0.1:{}/pub/a%20file.bin", server.port);
     assert_eq!(refused(wrong), Some(401));
-    let HostReply::Answer(answer) = look(
-        &rig,
-        Server::start(Kind::Unsized).url("pub/a%20file.bin"),
-    ) else {
+    let HostReply::Answer(answer) =
+        look(&rig, Server::start(Kind::Unsized).url("pub/a%20file.bin"))
+    else {
         panic!("no answer");
     };
     assert_eq!((answer.size, answer.ranges), (None, false));
