@@ -1,7 +1,7 @@
 //! What is written in the dialog for new links, and cannot be.
 
 use bloodlust_host::Inside;
-use bloodlust_link::protocol::{Draft, DraftEdit, Event, Msg, Start};
+use bloodlust_link::protocol::{Draft, DraftEdit, Event, FoundFile, Msg, Start};
 use rune::{Key, Mods};
 
 use super::hands::Hands;
@@ -237,4 +237,25 @@ fn only_the_answer_to_the_last_question_says_what_is_in_a_zip() {
         state.apply(Event::Draft(Some(draft)));
         assert!(state.peek.is_none());
     });
+}
+
+#[test]
+fn the_files_of_a_page_go_into_the_dialog() {
+    let mut hands = Hands::on("offer-page", LARGE);
+    hands.press("peek/deep");
+    let (number, key, deep) = (1, 0, true);
+    let asked = Msg::FindFiles { number, key, deep };
+    assert_eq!(last(&mut hands), Some(asked));
+    let files = vec![FoundFile {
+        url: "https://example.org/a.zip".to_owned(),
+        page: "https://example.org/more".to_owned(),
+    }];
+    hands
+        .0
+        .update(|state, _| state.found_files(0, Some(Vec::new())));
+    hands.pass();
+    assert!(!hands.has("peek/deep"));
+    let found = files.clone();
+    hands.0.update(|state, _| state.found_files(1, Some(found)));
+    assert_eq!(last(&mut hands), Some(Msg::OfferFound { key, files }));
 }

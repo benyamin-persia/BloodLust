@@ -14,11 +14,13 @@ use bloodlust_host::door::{Door, Knock};
 use bloodlust_host::system::Folders;
 use bloodlust_host::{Host, Inside};
 use bloodlust_link::protocol::{
-    After, Browser, Event, Hello, HostCall, HostReply, Id, Msg, Notice, NoticeAction, Tone,
+    After, Browser, Event, FoundFile, Hello, HostCall, HostReply, Id, Msg, Notice, NoticeAction,
+    Tone,
 };
 use bloodlust_link::{Core, Death, Output, Voice, find_core};
 use rune::{LocalTime, Waker};
 
+use crate::desk::is_file_with;
 use crate::figures;
 use crate::keyring::Keyring;
 
@@ -40,6 +42,8 @@ pub(crate) enum Incoming {
     Answered(Id),
     /// What is in the zip that was asked for under this number, or nothing when nobody can tell.
     Inside(u64, Option<Vec<Inside>>),
+    /// The files that a page leads to, in the same way.
+    Found(u64, Option<Vec<FoundFile>>),
     /// Everything is done, and the person wanted the program to end then.
     Leave,
 }
@@ -220,6 +224,19 @@ impl Live {
                     let inbox = Arc::clone(&inbox);
                     host.look_inside(request, move |files| {
                         inbox.put(Incoming::Inside(number, files));
+                    });
+                    answer(HostReply::Done);
+                } else if let HostCall::FindFiles {
+                    number,
+                    request,
+                    deep,
+                    endings,
+                } = call
+                {
+                    let inbox = Arc::clone(&inbox);
+                    let is_file = move |link: &str| is_file_with(link, &endings);
+                    host.find_files(request, deep, is_file, move |files| {
+                        inbox.put(Incoming::Found(number, files));
                     });
                     answer(HostReply::Done);
                 } else if Keyring::is_for(&call) {

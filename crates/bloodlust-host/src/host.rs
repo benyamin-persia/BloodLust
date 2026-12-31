@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bloodlust_link::protocol::{
-    Answer, HostCall, HostReply, Network, Proxy, ProxyMode, Request, TroubleKind, VeinOrder,
-    VeinReport,
+    Answer, FoundFile, HostCall, HostReply, Network, Proxy, ProxyMode, Request, TroubleKind,
+    VeinOrder, VeinReport,
 };
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Mutex;
 
+use crate::grab;
 use crate::http::{Http, Part, Reply};
 use crate::inside::{self, Inside};
 use crate::system::{self, Keyring};
@@ -137,6 +138,26 @@ impl Host {
                 inside::list(&http, &request, size).await
             };
             reply(found.await.ok());
+        });
+    }
+
+    /// Finds the files that a page leads to and returns at once. With `deep` also those of the pages
+    /// that it leads to at its own site. `reply` hears of it as in [`Self::call`], and of nothing when
+    /// the page cannot be read.
+    pub fn find_files(
+        &self,
+        request: Request,
+        deep: bool,
+        is_file: impl Fn(&str) -> bool + Send + Sync + 'static,
+        reply: impl FnOnce(Option<Vec<FoundFile>>) + Send + 'static,
+    ) {
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let http = Arc::clone(&self.http);
+        runtime.spawn(async move {
+            let found = grab::find(&http, &request, deep, is_file).await;
+            reply(found.ok());
         });
     }
 }

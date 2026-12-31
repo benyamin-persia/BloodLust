@@ -244,6 +244,16 @@ pub(crate) const ALL: &[Scene] = &[
         state.peek = Some(Peek::into_zip(one.key, files.collect()));
         state.apply(Event::Draft(Some(draft(vec![one]))));
     }),
+    ("offer-page", |state| {
+        hunt(state);
+        let mut one = link(0, "lectures", 6);
+        one.fault = Some(Fault {
+            kind: FaultKind::Link,
+            title: "This is a web page, not a file".to_owned(),
+            ..Fault::default()
+        });
+        state.apply(Event::Draft(Some(draft(vec![one]))));
+    }),
     ("offer-wrong", |state| {
         hunt(state);
         let one = link(0, "the-castle-of-otranto.epub", 6);

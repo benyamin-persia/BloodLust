@@ -29,6 +29,8 @@
 {"acceptDraft":{"start":"now"}}
 {"acceptDraft":{"start":"later"}}
 {"lookInside":{"number":4,"key":3}}
+{"findFiles":{"number":5,"key":3,"deep":true}}
+{"offerFound":{"key":3,"files":[{"url":"https://example.org/a.zip","page":"https://example.org/more"}]}}
 "closeDraft"
 {"resume":{"ids":[1,2]}}
 {"pause":{"ids":[]}}

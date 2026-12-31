@@ -1,9 +1,10 @@
-//! What is behind a link, before anything of it is loaded: the files in a zip.
+//! What is behind a link, before anything of it is loaded: the files in a zip, and those that a web
+//! page leads to.
 
 use bloodlust_art::widgets::{Button, below, beside, line, spinner};
 use bloodlust_art::{Look, Sign, space, type_};
 use bloodlust_host::Inside;
-use bloodlust_link::protocol::{Draft, DraftItem, Msg};
+use bloodlust_link::protocol::{Draft, DraftItem, FaultKind, FoundFile, Msg};
 use rune::{El, ScrollSpec};
 
 use crate::app::State;
@@ -11,6 +12,8 @@ use crate::figures;
 
 /// Rows of a zip that are seen at once.
 const SEEN: usize = 6;
+/// The core says this of a link that leads to a page.
+const PAGE: &str = "This is a web page, not a file";
 
 #[derive(Debug, Default)]
 pub(crate) struct Peek {
@@ -52,18 +55,39 @@ impl Peek {
 /// Whether the name is that of a zip. Many files are one and have another ending, but there nobody
 /// wants to see it.
 fn is_zip(item: &DraftItem) -> bool {
+    has_ending(item, "zip")
+}
+
+fn has_ending(item: &DraftItem, wanted: &str) -> bool {
     let ending = item.name.rsplit_once('.').map(|(_, ending)| ending);
-    ending.is_some_and(|ending| ending.eq_ignore_ascii_case("zip"))
+    ending.is_some_and(|ending| ending.eq_ignore_ascii_case(wanted))
+}
+
+fn is_page(item: &DraftItem) -> bool {
+    let fault = item.fault.as_ref();
+    fault.is_some_and(|fault| fault.kind == FaultKind::Link && fault.title == PAGE)
+        || fault.is_none() && (has_ending(item, "html") || has_ending(item, "htm"))
 }
 
 impl State {
     /// Looks into the zip behind this link of the draft.
     fn peek(&mut self, key: u32) {
+        let number = self.ask_behind(key);
+        self.send(Msg::LookInside { number, key });
+    }
+
+    /// Finds the files that the page behind this link leads to.
+    fn hunt_page(&mut self, key: u32, deep: bool) {
+        let number = self.ask_behind(key);
+        self.send(Msg::FindFiles { number, key, deep });
+    }
+
+    fn ask_behind(&mut self, key: u32) -> u64 {
         self.peeks += 1;
         let number = self.peeks;
         let found = Found::Looking;
         self.peek = Some(Peek { key, number, found });
-        self.send(Msg::LookInside { number, key });
+        number
     }
 
     /// The answer to one question. Another one may have been asked since.
@@ -76,17 +100,35 @@ impl State {
             };
         }
     }
+
+    /// They go into the dialog, where a person picks from them.
+    pub(crate) fn found_files(&mut self, number: u64, files: Option<Vec<FoundFile>>) {
+        let Some(own) = self.peek.as_mut().filter(|own| own.number == number) else {
+            return;
+        };
+        match files {
+            None => own.found = Found::Nothing("The page cannot be read."),
+            Some(files) if files.is_empty() => {
+                own.found = Found::Nothing("There are no links to files on it.");
+            }
+            Some(files) => {
+                let key = own.key;
+                self.peek = None;
+                self.send(Msg::OfferFound { key, files });
+            }
+        }
+    }
 }
 
 /// In the dialog for a single link: the way to what is behind it, and what was found.
 pub(crate) fn view(state: &State, look: &Look, item: &DraftItem) -> Option<El> {
-    if item.looking || !is_zip(item) {
+    if item.looking || !(is_zip(item) || is_page(item)) {
         return None;
     }
     let peek = state.peek.as_ref().filter(|own| own.key == item.key);
     let whole = below(space::TIGHT).w_full().key("offer/peek");
     Some(match peek.map(|own| &own.found) {
-        None => whole.child(way(look, item)),
+        None => whole.child(ways(look, item)),
         Some(Found::Looking) => whole.child(
             beside(space::SNUG)
                 .h(space::LINE)
@@ -95,17 +137,29 @@ pub(crate) fn view(state: &State, look: &Look, item: &DraftItem) -> Option<El> {
         ),
         Some(Found::Nothing(words)) => whole
             .child(line(*words, type_::SECOND, look.theme.ink_soft))
-            .child(way(look, item)),
+            .child(ways(look, item)),
         Some(Found::Files(files)) => whole.child(list(state, look, files)),
     })
 }
 
-fn way(look: &Look, item: &DraftItem) -> El {
+fn ways(look: &Look, item: &DraftItem) -> El {
     let key = item.key;
-    let button = Button::quiet(look, "peek/zip", "See what is inside")
-        .with(Sign::Search)
-        .on_press(move |state: &mut State| state.peek(key));
-    rune::row().ml(-space::GAP).child(button)
+    let row = rune::row().ml(-space::GAP).gap(space::SNUG);
+    let way = |own: &str, words: &str| Button::quiet(look, own, words).with(Sign::Search);
+    if is_zip(item) {
+        return row.child(
+            way("peek/zip", "See what is inside")
+                .on_press(move |state: &mut State| state.peek(key)),
+        );
+    }
+    row.child(
+        way("peek/page", "Find files on this page")
+            .on_press(move |state: &mut State| state.hunt_page(key, false)),
+    )
+    .child(
+        way("peek/deep", "And on the pages behind it")
+            .on_press(move |state: &mut State| state.hunt_page(key, true)),
+    )
 }
 
 fn list(state: &State, look: &Look, files: &[Inside]) -> El {

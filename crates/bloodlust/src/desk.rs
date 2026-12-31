@@ -284,20 +284,9 @@ fn start_with_system(on: bool) {
 /// The links in a copied text, when it is nothing but links to files. An address that somebody
 /// copies to send it to a friend is none of our business.
 fn files_in<'a>(text: &'a str, categories: &[Category]) -> Vec<&'a str> {
-    let known = |ending: &str| {
-        let endings = categories.iter().flat_map(|own| &own.extensions);
-        endings
-            .into_iter()
-            .any(|own| own.eq_ignore_ascii_case(ending))
-    };
     let is_file = |link: &str| {
-        let path = link.split(['?', '#']).next().unwrap_or_default();
-        let name = path
-            .splitn(4, '/')
-            .nth(3)
-            .and_then(|path| path.rsplit('/').next());
-        let ending = name.and_then(|name| name.rsplit_once('.'));
-        ending.is_some_and(|(_, ending)| known(ending))
+        let endings = categories.iter().flat_map(|own| &own.extensions);
+        is_file_with(link, endings)
     };
     let words: Vec<&str> = text.split_whitespace().collect();
     if words.iter().all(|word| is_link(word) && is_file(word)) {
@@ -305,6 +294,22 @@ fn files_in<'a>(text: &'a str, categories: &[Category]) -> Vec<&'a str> {
     } else {
         Vec::new()
     }
+}
+
+/// Whether an address ends like a file of these kinds.
+pub(crate) fn is_file_with<'a>(link: &str, endings: impl IntoIterator<Item = &'a String>) -> bool {
+    let path = link.split(['?', '#']).next().unwrap_or_default();
+    let name = path
+        .splitn(4, '/')
+        .nth(3)
+        .and_then(|path| path.rsplit('/').next());
+    let name = name.unwrap_or_default().to_ascii_lowercase();
+    // One may have more than one part, such as `tar.gz`.
+    let mut endings = endings.into_iter().map(|own| own.to_ascii_lowercase());
+    endings.any(|own| {
+        name.strip_suffix(&own)
+            .is_some_and(|name| name.ends_with('.'))
+    })
 }
 
 #[cfg(test)]
@@ -420,5 +425,8 @@ mod tests {
         ] {
             assert_eq!(of(text), 0, "{text}");
         }
+        let packed = ["tar.gz".to_owned()];
+        assert!(is_file_with("https://example.org/a.Tar.gz?b", &packed));
+        assert!(!is_file_with("https://example.org/a.gz", &packed));
     }
 }
