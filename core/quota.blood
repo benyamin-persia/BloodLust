@@ -63,6 +63,21 @@ priv fn Engine.never_fits(e: Engine, item: Item, r: Run) -> bool {
     item.view.resumable == .Some(false) && if item.view.size is .Some(size) { size > quota } else { r.plan.here() >= quota }
 }
 
+/// Whether this one and those that run take the limit from each other. Files that begin with the first
+/// byte each time would do that in every period, and none of them would ever end.
+pub fn Engine.would_starve(e: Engine, id: u64) -> bool {
+    let own = e.needs_at_once(id)
+    let others: u64 = 0
+    for r in e.runs { if r.goal is .None { others += e.needs_at_once(r.id) } }
+    own > 0 && others > 0 && own + others > e.settings.downloads.quota
+}
+
+/// How much of the limit a file has to get in one go. One of unknown size may need all of it.
+priv fn Engine.needs_at_once(e: Engine, id: u64) -> u64 {
+    let quota = e.settings.downloads.quota
+    if e.list.view(id) is .Some(item) && item.view.resumable == .Some(false) { std.num.min(item.view.size ?? quota, quota) } else { 0 }
+}
+
 /// Whether all its bytes are here, and only the rest of the work is left.
 pub fn Run.is_whole(r: Run) -> bool {
     r.phase is .Fetch && if r.stream is .Some(s) { s.is_whole() } else { r.plan.is_whole() }

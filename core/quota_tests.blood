@@ -155,3 +155,51 @@ test "a clock that is set does not hold the downloads for longer than the limit 
         assert w.now.ns - from <= 61 * SECOND && w.wrong == ""
     }
 }
+
+test "two files without parts do not take the limit from each other" {
+    for tells_size in [true, false] {
+        for seed in 0..10u64 {
+            let w = World.new(seed)
+            for n in 1..4u64 { w.web.insert("https://a.org/$n.bin", Served { size: 200_000, ranges: false, tells_size }) }
+            w.gulp = 10_000
+            w.open()
+            w.set_quota(300_000, 5)
+            let from = w.now.ms
+            for n in 1..4u64 { w.send(.Offer { value: one_link("https://a.org/$n.bin") }) }
+            w.rest()
+            assert [1u64, 2, 3].all({ id => w.shown(id).status is .Finished }) && w.wrong == ""
+            // One in each period, and the first may go by before it is known what they are.
+            assert w.now.ms - from < 5 * 5 * 3_600_000
+        }
+    }
+}
+
+test "small files without parts still come together" {
+    let w = World.new(1)
+    for n in 1..3u64 { w.web.insert("https://a.org/$n.bin", Served { size: 100_000, ranges: false }) }
+    w.gulp = 1_000
+    w.open()
+    w.set_quota(300_000, 5)
+    for n in 1..3u64 { w.send(.Offer { value: one_link("https://a.org/$n.bin") }) }
+    w.until("both") { w => w.lanes.len() == 2 }
+    w.rest()
+    assert w.wrong == ""
+}
+
+test "a locked piece that is a part of a file counts while it comes" {
+    for seed in 0..20u64 {
+        let w = World.new(seed)
+        let list = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:4,\n#EXT-X-BYTERANGE:400000@1000000\nall.ts\n#EXT-X-ENDLIST\n"
+        w.web.insert("https://a.org/s.m3u8", Served { size: 0, media: "application/x-mpegurl", body: list })
+        w.web.insert("https://a.org/key", Served { size: 16 })
+        w.web.insert("https://a.org/all.ts", Served { size: 2_000_000 })
+        w.gulp = 10_000
+        w.open()
+        w.set_quota(900_000, 5)
+        w.send(.Offer { value: one_link("https://a.org/s.m3u8") })
+        w.until("some of it") { w => w.e.realm.counted > 100_000 }
+        assert w.e.realm.counted < 400_000
+        w.until("the film") { w => w.shown(1).status is .Finished }
+        assert w.e.realm.counted == 400_000 && w.wrong == ""
+    }
+}

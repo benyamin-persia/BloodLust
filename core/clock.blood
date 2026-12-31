@@ -100,7 +100,7 @@ pub fn Engine.fill_places(mut e: Engine) {
 
 priv fn Engine.fill(mut e: Engine, queue: u64, places: u32) {
     let taken = e.runs.count { r => r.queue == queue }
-    while taken < places.to_u64() && e.list.next_waiting(queue) is .Some(id) {
+    while taken < places.to_u64() && e.list.next_waiting(queue) is .Some(id) && !e.would_starve(id) {
         e.start_run(id, queue)
         taken += 1
     }

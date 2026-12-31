@@ -7,6 +7,8 @@ Downloads:
 - Files on FTP servers are downloaded like all others, in several parts and with a pause.
 - A data limit: so many gigabytes in so many hours, for all downloads together. What is left waits and
   goes on by itself when the time is over.
+- After a new link for a download whose unfinished file is gone, the size of the old one still counted.
+  With a server that names no size, the file could end up broken.
 
 The window:
 
