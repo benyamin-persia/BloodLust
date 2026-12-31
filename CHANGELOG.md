@@ -11,6 +11,9 @@ Window:
 - On Windows it shows above the others when it has a question, for example about a download from the
   browser. It used to open behind the browser.
 
+- A finished file is marked as one from the network, and the virus scanner of the computer looks at it,
+  as with a browser.
+
 ## 1.0.1 (2026-12-29)
 
 Only repairs.
