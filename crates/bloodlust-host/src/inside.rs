@@ -136,9 +136,11 @@ fn entry(list: &[u8]) -> Option<(Inside, &[u8])> {
     let end = more_end + length(32)?;
     let plain = list.get(HEAD..name_end)?;
     let more = list.get(name_end..more_end)?;
+    // With that bit the plain name is the right one, whatever the other says.
+    let is_new = number(list, 8, 2)? & UTF8 != 0;
     let name = match other_name(more, plain) {
-        Some(other) => name_of(other, true),
-        None => name_of(plain, number(list, 8, 2)? & UTF8 != 0),
+        Some(other) if !is_new => name_of(other, true),
+        _ => name_of(plain, is_new),
     };
     let mut size = number(list, 24, 4)?;
     if size == u64::from(u32::MAX) {
@@ -148,7 +150,9 @@ fn entry(list: &[u8]) -> Option<(Inside, &[u8])> {
 }
 
 /// Many programs write UTF-8 and do not say so. A name in the old way is hardly ever UTF-8 by chance.
+/// Programs unpack only what stands before a zero.
 fn name_of(bytes: &[u8], is_new: bool) -> String {
+    let bytes = bytes.split(|byte| *byte == 0).next().unwrap_or_default();
     let name = match str::from_utf8(bytes) {
         Err(_) if !is_new => old_name(bytes),
         _ => String::from_utf8_lossy(bytes).into_owned(),
@@ -268,18 +272,23 @@ mod tests {
     #[test]
     fn a_file_is_called_what_it_is_unpacked_as() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-        let with = |version: u8, crc: u32| {
+        let of = |bits: u8, version: u8, crc: u32| {
             let own = [&[version][..], &crc.to_le_bytes(), b"report.exe"].concat();
             let length = u16::try_from(own.len()).unwrap().to_le_bytes();
             let more = [&[9, 0, 0, 0, 0x75, 0x70][..], &length, &own].concat();
-            let all = entries(&named("report.txt", 1, &more)).unwrap();
-            all[0].name.clone()
+            let mut list = named("report.txt", 1, &more);
+            list[9] = bits;
+            entries(&list).unwrap()[0].name.clone()
         };
+        let with = |version, crc| of(0, version, crc);
         let right = crc32(b"report.txt");
         assert_eq!(with(1, right), "report.exe");
         // It belongs to another name, or nobody knows how to read it.
         assert_eq!(with(1, right + 1), "report.txt");
         assert_eq!(with(2, right), "report.txt");
+        // The plain one says that it is UTF-8 already.
+        assert_eq!(of(8, 1, right), "report.txt");
+        assert_eq!(name_of(b"report.exe\0.txt", true), "report.exe");
     }
 
     #[test]
