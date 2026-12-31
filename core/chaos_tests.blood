@@ -153,6 +153,13 @@ pub fn World.check_end(mut w: World) {
     if order != w.window.order { return w.blame("the ledger has $order, the window ${w.window.order}") }
 }
 
+/// Nothing waits for the end of a period any more.
+pub fn World.lift_quota(mut w: World) {
+    let free = w.window.settings[0].clone()
+    free.downloads.quota = 0
+    w.send(.SetSettings { value: free })
+}
+
 /// A run with everything that can happen, and then a calm in which all of it has to end well.
 priv fn World.live(mut w: World, turns: u64) {
     fill_web(mut w)
@@ -169,9 +176,7 @@ priv fn World.live(mut w: World, turns: u64) {
     }
     w.trouble = 0
     for i in 0..9u64 { let _ = w.web.modify(file_url(i)) { mut s => s.refuses = 0 } }
-    let free = w.window.settings[0].clone()
-    free.downloads.quota = 0
-    w.send(.SetSettings { value: free })
+    w.lift_quota()
     w.send(.StartQueue { id: 100 })
     w.send(.StartQueue { id: 101 })
     for _ in 0..3 {
