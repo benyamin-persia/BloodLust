@@ -63,10 +63,10 @@ impl Address {
     }
 
     /// The path as FTP wants it: from the folder that one begins in, and nothing in it escaped.
-    /// Old servers have names that are no UTF-8, so these are bytes.
+    /// Old servers have names that are no UTF-8, so these are bytes. A question mark is a letter there.
     pub(crate) fn path(&self) -> Vec<u8> {
-        let path = self.url.path();
-        let path = path.strip_prefix('/').unwrap_or(path);
+        let path = self.target();
+        let path = path.strip_prefix('/').unwrap_or(&path);
         rune_url::percent_decode_str(path).collect()
     }
 
@@ -283,6 +283,8 @@ mod tests {
         let ftp = Address::parse("ftp://example.org/pub/a%20%FC;1").unwrap();
         assert_eq!((ftp.port(), &*ftp.path()), (21, &b"pub/a \xfc;1"[..]));
         assert_eq!(ftp.at_port(5000).port(), 5000);
+        let odd = Address::parse("ftp://example.org/what%3F/now?.zip").unwrap();
+        assert_eq!(&*odd.path(), b"what?/now?.zip");
         // Two slashes further on begin no host.
         for (path, right) in [
             ("/old//bücher/1", "/old//b%C3%BCcher/1"),
