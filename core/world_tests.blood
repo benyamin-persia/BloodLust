@@ -81,6 +81,8 @@ pub struct World {
     /// Of a hundred things, how many go wrong.
     trouble: u64 = 0
     web: Map<str, Served> = Map.new()
+    /// What was asked for to look into a zip.
+    peeks: Vec<Request> = []
     /// No time passes and no lane goes on, but for a test that says so.
     frozen: bool = false
     /// How much comes at once, at most.
@@ -462,6 +464,10 @@ pub fn World.answer(mut w: World, move call: HostCall) -> HostReply {
         .Date { .. } => .Done
         .Keep { name, secret } => {
             if secret.is_empty() { let _ = w.secrets.remove(name) } else { w.secrets.insert(name, secret) }
+            .Done
+        }
+        .LookInside { request, .. } => {
+            w.peeks.push(request)
             .Done
         }
         .Recall { name } => .Secret { secret: w.secrets.get_cloned(name) ?? "" }

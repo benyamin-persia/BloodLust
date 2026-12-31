@@ -1,5 +1,6 @@
 //! What is written in the dialog for new links, and cannot be.
 
+use bloodlust_host::Inside;
 use bloodlust_link::protocol::{Draft, DraftEdit, Event, Msg, Start};
 use rune::{Key, Mods};
 
@@ -204,4 +205,36 @@ fn a_press_on_rename_is_enough_to_write_the_name() {
             "{sent:?}"
         );
     }
+}
+
+#[test]
+fn only_the_answer_to_the_last_question_says_what_is_in_a_zip() {
+    let mut hands = Hands::on("offer-zip", LARGE);
+    hands.0.update(|state, _| state.peek = None);
+    hands.pass();
+    hands.press("peek/zip");
+    let (number, key) = (1, 0);
+    assert_eq!(last(&mut hands), Some(Msg::LookInside { number, key }));
+    let has = |hands: &Hands, words: &str| {
+        let all = hands.0.elements();
+        all.iter().any(|el| el.text.as_deref() == Some(words))
+    };
+    let files = || {
+        let name = "a night.txt".to_owned();
+        Some(vec![Inside { name, size: 7 }])
+    };
+    // One that was asked for before the dialog was closed.
+    hands.0.update(|state, _| state.peeked(0, files()));
+    hands.pass();
+    assert!(!has(&hands, "a night.txt"));
+    hands.0.update(|state, _| state.peeked(1, files()));
+    hands.pass();
+    assert!(has(&hands, "a night.txt"));
+    // Another link has taken its place.
+    hands.0.update(|state, _| {
+        let mut draft = (**state.core.draft.as_ref().unwrap()).clone();
+        draft.items[0].key = 9;
+        state.apply(Event::Draft(Some(draft)));
+        assert!(state.peek.is_none());
+    });
 }

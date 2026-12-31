@@ -10,9 +10,9 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use bloodlust_host::Host;
 use bloodlust_host::door::{Door, Knock};
 use bloodlust_host::system::Folders;
+use bloodlust_host::{Host, Inside};
 use bloodlust_link::protocol::{
     After, Browser, Event, Hello, HostCall, HostReply, Id, Msg, Notice, NoticeAction, Tone,
 };
@@ -38,6 +38,8 @@ pub(crate) enum Incoming {
     Asked(Id),
     /// The answer to that call is there.
     Answered(Id),
+    /// What is in the zip that was asked for under this number, or nothing when nobody can tell.
+    Inside(u64, Option<Vec<Inside>>),
     /// Everything is done, and the person wanted the program to end then.
     Leave,
 }
@@ -214,6 +216,12 @@ impl Live {
                 if let HostCall::Leave { after: After::Quit } = call {
                     answer(HostReply::Done);
                     inbox.put(Incoming::Leave);
+                } else if let HostCall::LookInside { number, request } = call {
+                    let inbox = Arc::clone(&inbox);
+                    host.look_inside(request, move |files| {
+                        inbox.put(Incoming::Inside(number, files));
+                    });
+                    answer(HostReply::Done);
                 } else if Keyring::is_for(&call) {
                     host.call(call, watched(&inbox, id, answer));
                 } else {

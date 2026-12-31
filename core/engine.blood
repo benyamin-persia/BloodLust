@@ -228,6 +228,7 @@ priv fn Engine.obey(mut e: Engine, move m: Msg) {
             if start is .Now { e.tell_quota() }
         }
         .CloseDraft => e.close_draft()
+        .LookInside { number, key } => e.look_inside(number, key)
         .Resume { ids } => {
             for id in ids { e.resume(id) }
             e.tell_quota()

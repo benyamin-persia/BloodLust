@@ -337,6 +337,16 @@ priv fn Engine.draft_request(e: Engine, d: DraftState, i: u64) -> Request {
     e.request(c.item.url, c.found.link.headers, c.found.link.page, user, password)
 }
 
+/// Asks for what is in a zip as the zip itself is asked for: with the same login and the same headers.
+pub fn Engine.look_inside(mut e: Engine, number: u64, key: u32) {
+    let .Some(d) = std.mem.replace(mut e.draft, .None) else { return }
+    if d.items.find_index({ c => c.item.key == key }) is .Some(i) {
+        let request = e.draft_request(d, i)
+        e.ask(.Inside, .LookInside { number, request })
+    }
+    e.draft = .Some(move d)
+}
+
 /// The login that was in the link, or the one for all of them.
 priv fn Candidate.login(c: Candidate, d: DraftState) -> (str, str) {
     if c.late { return (c.found.address.user.clone(), c.found.address.password.clone()) }

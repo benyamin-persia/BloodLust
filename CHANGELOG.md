@@ -36,6 +36,10 @@ Downloads:
 
 - Files on FTP servers are downloaded like all others, in several parts and with a pause.
 
+Window:
+
+- The dialog for new links can look into a zip and lists its files, before anything of it is downloaded.
+
 ## 1.0.1 (2026-12-29)
 
 Only repairs.

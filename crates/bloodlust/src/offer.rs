@@ -69,8 +69,10 @@ impl State {
     pub(crate) fn draft_changed(&mut self) {
         if let Some(draft) = &self.core.draft {
             self.form.get_or_insert_default().take(draft);
+            self.peek = self.peek.take().filter(|peek| peek.is_of(draft));
         } else {
             self.form = None;
+            self.peek = None;
             self.missed = None;
             self.menu = self.menu.take().filter(|menu| !menu.is_of_offer());
         }

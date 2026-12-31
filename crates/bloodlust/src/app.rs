@@ -27,6 +27,7 @@ use crate::moves::Moves;
 use crate::offer::Form;
 use crate::pages::covens::Covens;
 use crate::pages::sanctum::{Choice, Sanctum};
+use crate::peek::Peek;
 use crate::seals::Seals;
 use crate::stir::{Passing, Stir};
 use crate::tag::Tag;
@@ -128,6 +129,10 @@ pub(crate) struct State {
     pub(crate) sanctum: Sanctum,
     /// What is written in the dialog for new links, while it is open.
     pub(crate) form: Option<Form>,
+    /// What is behind the link in it.
+    pub(crate) peek: Option<Peek>,
+    /// How often somebody has looked behind a link.
+    pub(crate) peeks: u64,
     /// A queue that somebody wanted for the links in the dialog, and that is not there.
     pub(crate) missed: Option<String>,
     pub(crate) covens: Covens,
@@ -182,6 +187,8 @@ impl State {
             desk: Desk::default(),
             sanctum: Sanctum::default(),
             form: None,
+            peek: None,
+            peeks: 0,
             missed: None,
             covens: Covens::default(),
             familiar: Familiar::default(),
@@ -439,6 +446,10 @@ impl State {
                 Incoming::Answered(call) => {
                     self.keyring.answered(call);
                     false
+                }
+                Incoming::Inside(number, files) => {
+                    self.peeked(number, files);
+                    true
                 }
                 Incoming::Leave => {
                     tx.quit();
