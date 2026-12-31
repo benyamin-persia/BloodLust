@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::mem;
 
 use bloodlust_link::protocol::{FoundFile, Request, TroubleKind};
+use tokio::time::{Instant, timeout_at};
 
 use crate::http::{Address, Http, Part, is_harmless};
 use crate::trouble::{Result, trouble};
@@ -14,6 +15,11 @@ const MOST_FILES: usize = 2000;
 const MOST_LINKS: usize = 20_000;
 /// Of one page, and of all addresses together.
 const MOST_BYTES: usize = 4 * 1024 * 1024;
+/// Each link of a page is read together with the address that it goes on from, so a long one is worth
+/// fewer links.
+const MOST_WORK: usize = 32 * 1024 * 1024;
+/// The pages behind the first may together take so many times as long as a server may say nothing.
+const WHOLE: u32 = 4;
 
 /// In these a tag is only text.
 const WORDS: [&str; 4] = ["script", "style", "textarea", "title"];
@@ -29,12 +35,13 @@ const MARKS: [(&str, char); 5] = [
 ];
 
 /// The addresses of all files that `is_file` knows. `deep` also looks at the pages that this one
-/// leads to.
+/// leads to, for as long as the answer `is_wanted`.
 pub(crate) async fn find(
     http: &Http,
     request: &Request,
     deep: bool,
     is_file: impl Fn(&str) -> bool,
+    is_wanted: impl Fn() -> bool,
 ) -> Result<Vec<FoundFile>> {
     let (home, text) = read(http, request, |_| true).await?;
     let mut search = Search {
@@ -45,11 +52,18 @@ pub(crate) async fn find(
         pages: Vec::new(),
     };
     search.read(&home, &text, deep.then_some(&home));
+    let end = Instant::now() + http.patience() * WHOLE;
     for page in mem::take(&mut search.pages) {
+        if !is_wanted() {
+            break;
+        }
         let own = request_for(&page, request)?;
         let within = |next: &Address| next.origin() == home.origin();
+        let Ok(page) = timeout_at(end, read(http, &own, within)).await else {
+            break;
+        };
         // One that is gone keeps nobody from the others.
-        if let Ok((from, text)) = read(http, &own, within).await {
+        if let Ok((from, text)) = page {
             search.read(&from, &text, None);
         }
     }
@@ -70,12 +84,13 @@ impl<F: Fn(&str) -> bool> Search<F> {
     /// Keeps the files that a page leads to, and the other pages at the site of `home`.
     fn read(&mut self, from: &Address, text: &str, home: Option<&Address>) {
         let (base, values) = links(from, text);
-        for value in values {
+        let most = MOST_WORK / base.as_str().len().max(1);
+        for value in values.into_iter().take(most) {
             // A long base makes a long address of every short link.
             if self.kept > MOST_BYTES || self.files.len() == MOST_FILES {
                 return;
             }
-            let Ok(link) = base.join(&value) else {
+            let Ok(link) = base.lead(&value) else {
                 continue;
             };
             let url = plain(&link);
@@ -87,7 +102,7 @@ impl<F: Fn(&str) -> bool> Search<F> {
             if (self.is_file)(&url) {
                 let page = plain(from);
                 self.files.push(FoundFile { url, page });
-            } else if home.is_some_and(|home| home.origin() == link.origin())
+            } else if home.is_some_and(|home| home.origin() == link.origin() && !link.is_ftp())
                 && self.pages.len() < MOST_PAGES
             {
                 self.pages.push(link);
@@ -247,7 +262,7 @@ mod tests {
     fn found(page: &str) -> Vec<String> {
         let from = Address::parse("https://a.org/b/page.html").unwrap();
         let (base, all) = links(&from, page);
-        let links = all.iter().filter_map(|link| base.join(link).ok());
+        let links = all.iter().filter_map(|link| base.lead(link).ok());
         links.map(|link| plain(&link)).collect()
     }
 
@@ -301,5 +316,35 @@ mod tests {
         search.read(&from, &format!("<base href=/{base}/>{links}"), Some(&from));
         assert!(search.kept < MOST_BYTES + 2 * base.len());
         assert_eq!(search.pages.len(), MOST_PAGES);
+    }
+
+    /// The same link over and over takes no memory, but as much time as all others.
+    #[test]
+    fn a_long_base_is_not_read_for_every_link() {
+        let from = Address::parse("https://a.org/").unwrap();
+        let base = "b".repeat(MOST_WORK / 100);
+        let page = |links| {
+            format!(
+                "<base href=/{base}/>{}<a href=/a.zip>",
+                "<a href=>".repeat(links)
+            )
+        };
+        for (links, files) in [(50, 1), (200, 0)] {
+            let mut search = Search {
+                is_file: |link: &str| link.ends_with("/a.zip"),
+                seen: HashSet::new(),
+                kept: 0,
+                files: Vec::new(),
+                pages: Vec::new(),
+            };
+            search.read(&from, &page(links), None);
+            assert_eq!(search.files.len(), files, "{links}");
+        }
+    }
+
+    #[test]
+    fn a_page_leads_to_files_on_other_kinds_of_servers() {
+        let page = r#"<a href="ftp://a.org/a.zip"><a href="file:///a.zip"><a href="data:,a.zip">"#;
+        assert_eq!(found(page), ["ftp://a.org/a.zip"]);
     }
 }

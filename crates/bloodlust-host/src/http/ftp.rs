@@ -3,6 +3,7 @@
 
 use std::io::{self, ErrorKind};
 use std::iter;
+use std::net::SocketAddr;
 use std::time::{Duration, UNIX_EPOCH};
 
 use bloodlust_link::protocol::{Answer, Request, TroubleKind};
@@ -25,6 +26,8 @@ const DAY: i64 = 86_400;
 /// The line on which commands go out and their answers come back.
 struct Talk {
     wire: Wire,
+    /// Who is at the other end, unless only a proxy knows that.
+    peer: Option<SocketAddr>,
     /// What was read ahead.
     ahead: Vec<u8>,
     patience: Duration,
@@ -46,9 +49,10 @@ async fn talk(net: &Net, request: &Request, part: Part, to: &Address) -> Result<
     if path.iter().any(|byte| b"\r\n\0".contains(byte)) {
         return Err(trouble(TroubleKind::Address, "a path with a line break"));
     }
-    let wire = dial::tunnel_raw(to, &net.proxies, &net.trust).await?;
+    let (wire, peer) = dial::tunnel_raw(to, &net.proxies, &net.trust).await?;
     let mut talk = Talk {
         wire,
+        peer,
         ahead: Vec::new(),
         patience: net.patience(),
     };
@@ -161,8 +165,14 @@ impl Talk {
                 "the server offers no way to send files",
             )
         })?;
-        // Some servers name an address of their own network, and others would send us elsewhere.
-        dial::tunnel_raw(&to.at_port(port), &net.proxies, &net.trust).await
+        // Some servers name an address of their own network, and others would send us elsewhere. The
+        // name may lead to several computers, and only this one has opened the port.
+        if let Some(mut peer) = self.peer {
+            peer.set_port(port);
+            return dial::straight(peer).await;
+        }
+        let to = to.at_port(port);
+        Ok(dial::tunnel_raw(&to, &net.proxies, &net.trust).await?.0)
     }
 
     async fn say(&mut self, command: &str) -> Result<(u16, String)> {
@@ -285,7 +295,7 @@ fn date_of(text: &str) -> Option<String> {
     let (year, month, day) = (part(0, 4)?, part(4, 6)?, part(6, 8)?);
     let (hour, minute, second) = (part(8, 10)?, part(10, 12)?, part(12, 14)?);
     let sound = (1..=12).contains(&month) && (1..=31).contains(&day);
-    if !sound || hour > 23 || minute > 59 || second > 60 {
+    if !sound || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     // Years that begin in March have the odd day at their end.
@@ -340,6 +350,8 @@ mod tests {
             "2024",
             "20241329120000",
             "19690101000000",
+            // Behind the last year that HTTP can write.
+            "99991231235960",
             "tomorrow at 8",
         ] {
             assert_eq!(date_of(odd), None, "{odd}");

@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -29,6 +29,10 @@ enum Kind {
     Text,
     /// It greets with empty lines, and never comes to an end.
     Endless,
+    /// Its files are from the last second that a calendar can have, and one more.
+    Late,
+    /// Another computer of the same name has the same port open.
+    Trapped,
 }
 
 struct Server {
@@ -90,11 +94,15 @@ fn talk(kind: Kind, wire: TcpStream, heard: &Mutex<Vec<String>>) -> Option<()> {
                 say("502 What?")?;
             }
             "SIZE" if is_there => say(&format!("213 {SIZE}"))?,
+            "MDTM" if kind == Kind::Late => say("213 99991231235960")?,
             "MDTM" if is_there => say("213 20240229120000")?,
             "EPSV" | "PASV" => {
                 let own = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
                 let port = own.local_addr().ok()?.port();
                 data = Some(own);
+                if kind == Kind::Trapped {
+                    set_trap(port);
+                }
                 if command == "EPSV" {
                     say(&format!("229 Entering Extended Passive Mode (|||{port}|)"))?;
                 } else {
@@ -123,6 +131,17 @@ fn talk(kind: Kind, wire: TcpStream, heard: &Mutex<Vec<String>>) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// Where a computer has only one address for its own name, nobody walks into it.
+fn set_trap(port: u16) {
+    if let Ok(trap) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+        thread::spawn(move || {
+            for mut wire in trap.incoming().map_while(Result::ok) {
+                let _ = wire.write_all(&b"bad".repeat(200_000));
+            }
+        });
+    }
 }
 
 fn look(rig: &Rig, url: String) -> HostReply {
@@ -218,6 +237,40 @@ fn a_file_of_unknown_size_is_whole_only_when_the_server_says_so() {
     rig.draw(1, 1, wish);
     let (at, trouble) = rig.trouble(1);
     assert_eq!((at, trouble.kind), (SIZE / 2, TroubleKind::Cut));
+}
+
+/// The program would end with it.
+#[test]
+fn a_date_that_nobody_can_write_is_none() {
+    let (server, rig) = (Server::start(Kind::Late), Rig::new());
+    let HostReply::Answer(answer) = look(&rig, server.url("pub/a%20file.bin")) else {
+        panic!("no answer");
+    };
+    assert_eq!((answer.size, &*answer.modified), (Some(SIZE), ""));
+}
+
+/// A name may lead to several computers, and the bytes wait at the one that has named the port.
+#[test]
+fn the_bytes_come_from_the_computer_that_was_asked() {
+    let server = Server::start(Kind::Trapped);
+    let rig = Rig::new();
+    let url = format!("ftp://localhost:{}/pub/a%20file.bin", server.port);
+    let (tell, told) = std::sync::mpsc::channel();
+    let request = Request {
+        url,
+        ..Request::default()
+    };
+    rig.host.as_ref().unwrap().call(
+        HostCall::Bytes {
+            request,
+            limit: SIZE,
+        },
+        move |reply| tell.send(reply).unwrap(),
+    );
+    let HostReply::Bytes { hex, .. } = told.recv().unwrap() else {
+        panic!("no bytes");
+    };
+    assert!(!hex.starts_with("626164"), "they are from another one");
 }
 
 /// A proxy whose answer comes together with the first words of the server behind it.

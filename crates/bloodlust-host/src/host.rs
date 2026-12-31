@@ -142,13 +142,14 @@ impl Host {
     }
 
     /// Finds the files that a page leads to and returns at once. With `deep` also those of the pages
-    /// that it leads to at its own site. `reply` hears of it as in [`Self::call`], and of nothing when
-    /// the page cannot be read.
+    /// that it leads to at its own site, as long as somebody waits: before each `is_wanted` is asked.
+    /// `reply` hears of it as in [`Self::call`], and of nothing when the page cannot be read.
     pub fn find_files(
         &self,
         request: Request,
         deep: bool,
         is_file: impl Fn(&str) -> bool + Send + Sync + 'static,
+        is_wanted: impl Fn() -> bool + Send + Sync + 'static,
         reply: impl FnOnce(Option<Vec<FoundFile>>) + Send + 'static,
     ) {
         let Some(runtime) = &self.runtime else {
@@ -156,7 +157,7 @@ impl Host {
         };
         let http = Arc::clone(&self.http);
         runtime.spawn(async move {
-            let found = grab::find(&http, &request, deep, is_file).await;
+            let found = grab::find(&http, &request, deep, is_file, is_wanted).await;
             reply(found.ok());
         });
     }
