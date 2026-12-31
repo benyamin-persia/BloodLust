@@ -70,22 +70,30 @@
 	/** For each video what was asked about it last, and when. */
 	const asked = new WeakMap();
 
-	addEventListener("playing", ({ target }) => {
-		if (!(target instanceof HTMLVideoElement)) return;
+	addEventListener("playing", ({ target, isTrusted }) => {
+		// A script can say so of thousands of videos, and a picture has no place for the bar.
+		if (!isTrusted || !(target instanceof HTMLVideoElement) || !(document.documentElement instanceof HTMLElement)) return;
+		forgetGone();
 		played.delete(target);
 		played.add(target);
 		show(target);
 	}, true);
 	addEventListener("pointermove", (event) => {
 		if (played.size === 0) return;
-		for (const video of played) if (!video.isConnected) played.delete(video);
+		forgetGone();
 		// Players may lie on top of each other, and the one that played last is the one that is meant.
 		const over = [...played].findLast((video) => isSeen(video) && isIn(event, video.getBoundingClientRect()));
 		if (over || event.target === shown?.host) show(over ?? shown.video);
 	}, { capture: true, passive: true });
 
-	const isSeen = (video) => video.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+	/** Nothing is laid over what fills the screen. */
+	const isSeen = (video) => !document.fullscreenElement && video.checkVisibility({ visibilityProperty: true, opacityProperty: true });
 	const isIn = ({ clientX: x, clientY: y }, box) => x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
+
+	/** Long pages throw away what is out of sight, and nothing here may keep it. */
+	function forgetGone() {
+		for (const video of played) if (!video.isConnected) played.delete(video);
+	}
 
 	async function show(video) {
 		const src = video.currentSrc;
@@ -135,7 +143,7 @@
 		if (shown !== bar) return;
 		const { video, host, root } = bar;
 		const box = video.getBoundingClientRect();
-		const gone = !isSeen(video) || box.width === 0 || document.fullscreenElement;
+		const gone = !isSeen(video) || box.width === 0;
 		if (host.matches(":hover") || root.querySelector(":focus-visible")) hideAt = Date.now() + STAYS;
 		if (gone || Date.now() > hideAt) {
 			drop();
@@ -150,7 +158,8 @@
 
 	function draw(video, choices) {
 		const host = document.createElement("div");
-		for (const [name, value] of [["all", "initial"], ["position", "fixed"], ["z-index", "2147483647"]]) {
+		// `all` leaves the direction as the page has it, and the words here are English.
+		for (const [name, value] of [["all", "initial"], ["direction", "ltr"], ["position", "fixed"], ["z-index", "2147483647"]]) {
 			host.style.setProperty(name, value, "important");
 		}
 		const words = element("span", "", "Download video");
