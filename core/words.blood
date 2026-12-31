@@ -124,6 +124,10 @@ pub fn space_fault(needed: str, free: str) -> Fault {
     f
 }
 
+pub fn quota_fault() -> Fault {
+    fault(.Unsupported, "The data limit is too small for this file", "The server only sends it from the beginning, so it cannot go on later. Raise the limit in the settings, then start it again.")
+}
+
 /// 1 234 567 890 bytes as "1.23 GB".
 pub fn size_words(bytes: u64) -> str {
     let units: [str; 5] = ["B", "KB", "MB", "GB", "TB"]

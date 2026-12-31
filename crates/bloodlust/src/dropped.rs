@@ -25,9 +25,11 @@ pub(crate) fn drop_files(_: &mut State, files: &[PathBuf], _: &mut Tx) {
 pub(crate) fn open_links(_: &mut State, tx: &mut Tx) {
     tx.open_file(
         FileDialogOptions::new(),
-        |state: &mut State, answer: FileDialogResult, tx| {
-            if let Ok(Some(path)) = answer {
-                drop_files(state, &[path], tx);
+        |state: &mut State, answer: FileDialogResult, tx| match answer {
+            Ok(Some(path)) => drop_files(state, &[path], tx),
+            Ok(None) => {}
+            Err(error) => {
+                state.tell_unread(format!("Your system could not ask for a file: {error}."));
             }
         },
     );
@@ -44,8 +46,15 @@ pub(crate) fn save_links(state: &State, ids: &[Id], tx: &mut Tx) {
     options.file_name = Some("links.txt".to_owned());
     tx.save_file(
         options,
-        move |_: &mut State, answer: FileDialogResult, _| {
-            let Ok(Some(path)) = answer else { return };
+        move |state: &mut State, answer: FileDialogResult, _| {
+            let path = match answer {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(error) => {
+                    let hint = error.to_string();
+                    return state.tell(Tone::Bad, "The links could not be saved.", &hint);
+                }
+            };
             std::thread::spawn(move || {
                 let saved = std::fs::write(&path, text);
                 window::update(move |state, _| match saved {
@@ -64,21 +73,35 @@ fn lines_of<'a>(links: impl Iterator<Item = &'a str>) -> String {
     links.flat_map(|link| [link, "\n"]).collect()
 }
 
-fn read(state: &mut State, written: Written) {
-    if !written.text.is_empty() {
+pub(crate) fn read(state: &mut State, written: Written) {
+    let some = !written.text.is_empty();
+    if some {
         state.offer(Via::Drop, written.text.join("\n"));
     }
-    if let Some(problem) = written.problem {
-        state.tell(Tone::Bad, &problem, "");
+    match written.problem {
+        Some(problem) if some => state.tell(Tone::Bad, &problem, ""),
+        Some(problem) => state.tell_unread(problem),
+        None => {}
+    }
+}
+
+impl State {
+    /// Says why there is nothing of a file. Under a dialog nobody would see it, so that says it.
+    fn tell_unread(&mut self, problem: String) {
+        let small = self.is_asked_in_tag();
+        match &mut self.form {
+            Some(form) if !small => form.unread = Some(problem),
+            _ => self.tell(Tone::Bad, &problem, ""),
+        }
     }
 }
 
 /// What is written in some files.
 #[derive(Debug, Default, PartialEq)]
-struct Written {
-    text: Vec<String>,
+pub(crate) struct Written {
+    pub(crate) text: Vec<String>,
     /// Why there is nothing of one of them, in words. One notice is enough.
-    problem: Option<String>,
+    pub(crate) problem: Option<String>,
 }
 
 fn written_in(files: &[PathBuf]) -> Written {

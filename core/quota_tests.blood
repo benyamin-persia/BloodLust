@@ -97,3 +97,57 @@ test "what was counted until the end is on the disk after it" {
 test "how long it takes is said in hours and minutes" {
     assert wait_words(1) == "1 min" && wait_words(3_540_001) == "1 h" && wait_words(12_000_000) == "3 h 20 min"
 }
+
+test "a file without parts that is larger than the limit does not use it up again and again" {
+    for (tells_size, size, ends) in [(true, 900_000u64, false), (false, 900_000, false), (true, 250_000, true)] {
+        for seed in 0..10u64 {
+            let w = World.with(seed, Served { size, ranges: false, tells_size })
+            w.gulp = 10_000
+            // Something else has used some of it.
+            w.set_quota(300_000, 5)
+            let since = w.now.ms
+            w.e.realm.counted = 100_000
+            w.e.realm.counted_since = since
+            w.send(.Offer { value: one_link(X) })
+            w.rest()
+            assert w.is_told() && w.wrong == ""
+            if ends { assert w.shown(1).status is .Finished } else { assert w.shown(1).fault == .Some(quota_fault()) && w.e.realm.counted_since == since }
+        }
+    }
+}
+
+test "nobody leaves the computer or keeps it awake while everything waits for the data limit" {
+    for seed in 0..10u64 {
+        let w = World.with(seed, Served { size: 900_000 })
+        w.gulp = 10_000
+        w.set_quota(300_000, 5)
+        let s = w.window.settings[0].clone()
+        s.downloads.after = .ShutDown
+        w.send(.SetSettings { value: s })
+        w.send(.Offer { value: one_link(X) })
+        w.until("the limit") { w => w.is_told() }
+        w.until("nothing open") { w => w.e.runs.is_empty() && w.e.pulse.due <= w.now.ns }
+        for _ in 0..50u64 { let _ = w.step() }
+        assert w.window.pulse is .Some(p) && p.running == 0 && p.waiting == 1
+        w.until("the file") { w => w.shown(1).status is .Finished || w.window.countdown is .Some(_) }
+        assert w.shown(1).status is .Finished
+        w.rest()
+        assert w.left.len() == 1 && w.wrong == ""
+    }
+}
+
+test "a clock that is set does not hold the downloads for longer than the limit lasts" {
+    for change in [-86_400_000i64, 86_400_000] {
+        let w = World.with(1, Served { size: 900_000 })
+        w.gulp = 10_000
+        w.set_quota(300_000, 24)
+        w.send(.Offer { value: one_link(X) })
+        w.until("the limit") { w => w.is_told() }
+        w.until("nothing open") { w => w.e.runs.is_empty() }
+        w.clock_says(w.now.ms + change)
+        // It looks at the clock once a minute.
+        let from = w.now.ns
+        w.until("another start") { w => w.e.runs.len() > 0 }
+        assert w.now.ns - from <= 61 * SECOND && w.wrong == ""
+    }
+}

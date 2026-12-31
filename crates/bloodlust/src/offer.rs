@@ -26,12 +26,15 @@ pub(crate) struct Form {
     pub(crate) password: TextEdit,
     pub(crate) limit: TextEdit,
     pub(crate) checksum: TextEdit,
+    /// Why there is nothing of a file that was opened here.
+    pub(crate) unread: Option<String>,
     /// Whether the rarer things are shown.
     pub(crate) more: bool,
 }
 
 impl Form {
     fn take(&mut self, draft: &Draft) {
+        self.unread = None;
         self.links.heard(&draft.text);
         self.folder
             .heard(draft.folder.as_deref().unwrap_or_default());
@@ -57,7 +60,8 @@ impl Form {
 
 impl State {
     /// Opens the dialog, empty or with a text that may have links in it.
-    pub(crate) fn offer(&self, via: Via, text: impl Into<String>) {
+    pub(crate) fn offer(&mut self, via: Via, text: impl Into<String>) {
+        self.tag.give_way();
         self.send(Msg::Offer(Offer {
             via,
             text: text.into(),

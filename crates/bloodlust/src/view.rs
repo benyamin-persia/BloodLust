@@ -22,9 +22,7 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>) -> El {
     let settled = settles(state, around.size, cx);
     let look = &*state.look_around(&Around { settled, ..around });
     cx.reduced_motion(look.motion.is_reduced());
-    cx.press_on_return();
-    cx.focus_ring(2.0, 2.0, look.theme.blood_bright);
-    cx.help_look(help_look(look));
+    at_hand(look, cx);
     state.moves.tidy();
 
     let own_pointer = state.setting(|settings| settings.look.own_pointer);
@@ -73,6 +71,13 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>) -> El {
         .on_paste(|state: &mut State, text: &str, _: &mut Tx| state.offer(Via::Clipboard, text))
         .on_drop_text(|state: &mut State, text: &str, _: &mut Tx| state.offer(Via::Drop, text))
         .on_drop_files(drop_files)
+}
+
+/// What the keyboard and the pointer find in a window.
+pub(crate) fn at_hand(look: &Look, cx: &mut Cx<State>) {
+    cx.press_on_return();
+    cx.focus_ring(2.0, 2.0, look.theme.blood_bright);
+    cx.help_look(help_look(look));
 }
 
 /// Whether the window has kept its size for a while, so that nobody is pulling at it.

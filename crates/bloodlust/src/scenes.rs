@@ -391,7 +391,7 @@ pub(crate) fn settings() -> Settings {
             port: 6662,
             key: "raven-7f3a-91c2-d05e".to_owned(),
             quiet: false,
-            small: true,
+            small: false,
         },
         system: System {
             tray: true,

@@ -44,7 +44,9 @@ pub fn Engine.keep_quota(mut e: Engine) {
         return
     }
     for id in [r.id for r in e.runs if r.goal is .None && !r.is_whole()] {
-        if e.list.view(id) is .Some(item) && (item.view.status is .Preparing || item.view.status is .Running) { e.put_back(id) }
+        let .Some(item) = e.list.view(id) else { continue }
+        if !(item.view.status is .Preparing || item.view.status is .Running) { continue }
+        if e.never_fits(item) && e.run_of(id) is .Some(i) { e.fail(i, quota_fault()) } else { e.put_back(id) }
     }
     if e.quota.told { return }
     e.quota.told = true
@@ -52,6 +54,11 @@ pub fn Engine.keep_quota(mut e: Engine) {
     // It has to wake up when the time is over.
     e.clock.due = 0
     e.tell_quota()
+}
+
+/// Whether it would begin with the first byte each time, and use all of the limit for nothing.
+priv fn Engine.never_fits(e: Engine, item: Item) -> bool {
+    item.view.resumable == .Some(false) && if item.view.size is .Some(size) { size > e.settings.downloads.quota } else { true }
 }
 
 /// Whether all its bytes are here, and only the rest of the work is left.

@@ -264,7 +264,7 @@ test("the bar over a video offers what plays there, and sends it", async () => {
 	const stream = { url: "https://cdn.org/master.m3u8?t=1", kind: "stream", size: null, name: "master.m3u8" };
 	const sender = { tab: { id: 2, url: "https://a.org/watch", title: "The crypt" }, url: "https://player.org/frame" };
 	const run = async (message, { settings, status = 204 } = {}) => {
-		const api = browser({ settings });
+		const api = browser({ settings: { bar: true, ...settings } });
 		api.storage.session.kept["found:2"] = [film, stream];
 		const { heard, fetch } = door(status);
 		start(api, fetch);

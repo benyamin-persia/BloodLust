@@ -41,7 +41,7 @@ impl State {
                 if !offer.quiet && browser {
                     self.ask_for_browser();
                 } else if !offer.quiet {
-                    window::show();
+                    self.ask_in_window();
                 }
                 self.send(Msg::Offer(offer));
             }

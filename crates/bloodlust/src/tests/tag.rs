@@ -1,7 +1,9 @@
 //! The small window about one download.
 
-use bloodlust_link::protocol::{Download, Event, Msg, Start, Status};
-use rune::{App, AppSpec, Env};
+use std::sync::Arc;
+
+use bloodlust_link::protocol::{Download, Draft, Event, Msg, Start, Status};
+use rune::{App, AppSpec, Env, Key, Mods};
 
 use super::hands::Hands;
 use super::settle;
@@ -83,4 +85,91 @@ fn everything_on_it_has_a_name() {
     hear(&mut hands, Event::Draft(None));
     let issues = hands.0.a11y_audit();
     assert!(issues.is_empty(), "{issues:#?}");
+}
+
+#[test]
+fn the_keyboard_is_enough_for_it() {
+    let mut hands = tag_with("offer");
+    hands.enter();
+    let start = Start::Now;
+    assert_eq!(hands.sent(), [Msg::AcceptDraft { start }]);
+
+    let mut hands = tag_with("offer");
+    hands.key(Key::Escape, Mods::NONE);
+    assert_eq!(hands.sent(), [Msg::CloseDraft]);
+
+    // A download goes on without it.
+    let mut hands = tag_with("offer");
+    hands.press("tag/now");
+    told(&mut hands, Status::Running);
+    hear(&mut hands, Event::Draft(None));
+    hands.sent();
+    assert!(hands.has("tag/turn"));
+    hands.key(Key::Escape, Mods::NONE);
+    assert_eq!(hands.sent(), []);
+    assert!(!hands.has("tag/turn"));
+}
+
+fn says(hands: &Hands, words: &str) -> bool {
+    let all = hands.0.elements();
+    all.iter()
+        .any(|el| el.text.as_deref().is_some_and(|text| text.contains(words)))
+}
+
+#[test]
+fn it_says_when_the_disk_has_no_room() {
+    let mut hands = tag_with("offer");
+    assert!(!says(&hands, "but only"));
+    let draft = hands.0.state.core.draft.clone();
+    let draft = Draft {
+        free: Some(1_000_000),
+        ..Arc::unwrap_or_clone(draft.unwrap())
+    };
+    hear(&mut hands, Event::Draft(Some(draft)));
+    assert!(says(&hands, "but only 1.0 MB free"));
+}
+
+/// The large window, while the small one asks about a link from the browser.
+fn large_beside() -> Hands {
+    let mut hands = Hands::on("hunt", (1280.0, 800.0));
+    let draft = super::offered();
+    hands.0.update(|state, _| {
+        state.change(|settings| settings.browser.small = true);
+        state.ask_for_browser();
+        state.hear_for_tag(&draft);
+        state.apply(draft);
+    });
+    hands.sent();
+    hands
+}
+
+#[test]
+fn the_large_window_can_be_used_while_the_small_one_asks() {
+    let mut hands = large_beside();
+    assert!(hands.0.state.is_asked_in_tag() && !hands.0.state.is_covered());
+    hands.pass();
+    assert!(!hands.has("offer/now"));
+}
+
+#[test]
+fn links_that_are_added_in_the_large_window_are_asked_about_there() {
+    let mut hands = large_beside();
+    let state = &mut hands.0.state;
+    state.offer(bloodlust_link::protocol::Via::Window, "");
+    assert!(!state.is_asked_in_tag() && state.is_covered());
+    hands.pass();
+    assert!(hands.has("offer/now"));
+}
+
+#[test]
+fn a_download_that_is_gone_makes_no_room_for_a_question_of_the_large_window() {
+    let mut hands = tag_with("offer");
+    hands.press("tag/now");
+    told(&mut hands, Status::Running);
+    hear(&mut hands, Event::Draft(None));
+    hear(&mut hands, super::offered());
+    assert!(hands.has("tag/turn"));
+    let (changed, gone) = (Vec::new(), vec![9_000]);
+    hear(&mut hands, Event::Downloads { changed, gone });
+    assert!(!hands.has("tag/now"));
 }

@@ -5,7 +5,7 @@ import { Door, inWords } from "../lib/door.js";
 import { media, withFound } from "../lib/found.js";
 import { referrer, usable, withSecrets } from "../lib/links.js";
 import { staysFor } from "../lib/rules.js";
-import { DEFAULTS, readEndings, readKey, readSites } from "../lib/settings.js";
+import { DEFAULTS, load, readEndings, readKey, readSites } from "../lib/settings.js";
 import { inOrder, progress, size, state } from "../lib/words.js";
 import { browser } from "./browser.js";
 
@@ -34,6 +34,13 @@ test("each rule keeps what it is for, and nothing else", () => {
 	assert.equal(stays({}, { endings: ["tar.gz"] }), undefined);
 	assert.equal(stays({ filename: "a.ISO" }, { endings: ["iso"] }), undefined);
 	assert.equal(stays({ filename: "miso" }, { endings: ["iso"] }), "ending");
+});
+
+test("the bar over videos waits until a person turns it on, also after an update", async () => {
+	const { storage } = browser({ settings: { takes: true, hold: "altKey" } });
+	assert.equal((await load({ storage })).bar, false);
+	await storage.local.set({ bar: true });
+	assert.equal((await load({ storage })).bar, true);
 });
 
 test("lists are read in every way people write them", () => {

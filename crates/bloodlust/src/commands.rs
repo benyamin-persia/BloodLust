@@ -56,7 +56,7 @@ impl State {
         self.dead.is_some()
             || self.new
             || self.core.countdown.is_some()
-            || self.form.is_some()
+            || self.form.is_some() && !self.is_asked_in_tag()
             || self.ask.is_some()
     }
 
