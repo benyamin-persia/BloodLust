@@ -253,6 +253,7 @@ fn event_words(event: Event) -> str {
             out
         }
         .Order(ids) => "order $ids"
+        .Draft(.None) => "the question is over"
         .Notice { value } => value.message.clone()
         .Vein(.Open { flow, path, .. }) => "open $flow $path"
         .Vein(.Draw { flow, lane, from, until, .. }) => "draw $flow $lane $from $until"

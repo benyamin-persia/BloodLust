@@ -176,6 +176,16 @@ test "what is behind a link is asked for with the login and the headers of its d
     assert r.headers.any { h => h.name == "Cookie" && h.value == COOKIE }
 }
 
+test "the window knows the new download when the question is over" {
+    let w = World.with(2, Served { size: 1_000 })
+    w.send(.Offer { value: Offer { quiet: false, ..from_browser(X, "") } })
+    w.rest()
+    w.tells = true
+    w.send(.AcceptDraft { start: .Now })
+    let over = [line == "the question is over" for line in w.tale if line == "the question is over" || line.starts_with("gone ")]
+    assert over.len() > 1 && !over[0] && over.any { x => x }
+}
+
 test "the files of a page are asked for as the page was, but only at its own host" {
     let (own, other) = ("https://a.org/one.zip", "https://b.org/two.zip")
     for typed in [true, false] {

@@ -11,6 +11,9 @@ use crate::app::State;
 use crate::bridge::Bridge;
 use crate::{scenes, tag};
 
+/// What the browser has sent.
+const LINK: &str = "https://library.example.org/the-castle-of-otranto.epub";
+
 fn tag_with(scene: &str) -> Hands {
     let app = App::new(AppSpec::<State> {
         fonts: &bloodlust_art::type_::FONTS,
@@ -39,6 +42,7 @@ fn told(hands: &mut Hands, status: Status) {
     let new = Download {
         id: 9_000,
         name: "the-castle-of-otranto.epub".to_owned(),
+        url: LINK.to_owned(),
         size: Some(100),
         done: 50,
         status,
@@ -62,6 +66,24 @@ fn it_goes_from_the_question_to_the_file() {
     assert!(!hands.has("tag/open"));
     told(&mut hands, Status::Finished);
     assert!(hands.has("tag/open") && hands.has("tag/folder") && !hands.has("tag/turn"));
+}
+
+/// One that was sent without a question may have come in between.
+#[test]
+fn it_shows_the_download_of_its_own_link() {
+    let mut hands = tag_with("offer");
+    hands.press("tag/now");
+    let other = Download {
+        id: 8_999,
+        url: "https://library.example.org/other.zip".to_owned(),
+        status: Status::Finished,
+        ..Download::default()
+    };
+    let (changed, gone) = (vec![other], Vec::new());
+    hear(&mut hands, Event::Downloads { changed, gone });
+    told(&mut hands, Status::Running);
+    hear(&mut hands, Event::Draft(None));
+    assert!(hands.has("tag/turn") && !hands.has("tag/open"));
 }
 
 #[test]

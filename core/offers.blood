@@ -338,9 +338,10 @@ priv fn Candidate.look_again(mut c: Candidate) {
     c.look = .Wanted
 }
 
+/// The window hears of it after the downloads that have come of the question.
 pub fn Engine.close_draft(mut e: Engine) {
     e.draft = .None
-    e.say(.Draft(.None))
+    e.dirty.closed = true
 }
 
 /// Asks the next servers, and tells the window what is new.

@@ -36,6 +36,8 @@ pub struct Dirty {
     pub settings: bool = false
     pub update: bool = false
     pub countdown: bool = false
+    /// The question about new links is over.
+    pub closed: bool = false
 }
 
 /// How long to wait after something could not be written.
@@ -393,6 +395,7 @@ priv fn Engine.flush_sections(mut e: Engine) {
     if d.settings { e.say(.Settings { value: e.settings.clone() }) }
     if d.countdown { e.say(.Countdown(e.clock.countdown.clone())) }
     if d.update { e.say(.Update(e.update.clone())) }
+    if d.closed { e.say(.Draft(.None)) }
 }
 
 priv fn Engine.save_log(mut e: Engine) {

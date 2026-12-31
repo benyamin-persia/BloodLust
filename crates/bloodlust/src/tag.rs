@@ -39,13 +39,17 @@ pub(crate) struct Tag {
     told: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 enum About {
     /// The links that are about to be added.
     #[default]
     Offer,
-    /// They were taken. The download that comes of them has a higher number than this.
-    Taken(Id),
+    /// This one was taken. The download that comes of it has the same link, and a higher number than
+    /// all before.
+    Taken {
+        url: String,
+        last: Id,
+    },
     One(Id),
 }
 
@@ -120,11 +124,12 @@ impl State {
     /// Opens it, closes it when it is about nothing any more, and finds the download that has come
     /// of a link.
     pub(crate) fn tend_tag(&mut self, tx: &mut Tx) {
-        if let About::Taken(last) = self.tag.about
+        if let About::Taken { url, last } = &self.tag.about
             && self.core.draft.is_none()
         {
-            let new = self.core.downloads.keys().filter(|id| **id > last).min();
-            self.tag.about = new.map_or(About::Offer, |id| About::One(*id));
+            let mut all = self.core.downloads.values();
+            let new = all.find(|own| own.id > *last && own.url == *url);
+            self.tag.about = new.map_or(About::Offer, |own| About::One(own.id));
             self.tag.told = false;
         }
         let part = zoom(self);
@@ -158,7 +163,7 @@ impl State {
         }
         let over = match self.tag.about {
             About::One(_) => own.is_none(),
-            About::Offer | About::Taken(_) => self.core.draft.is_none(),
+            About::Offer | About::Taken { .. } => self.core.draft.is_none(),
         };
         if over {
             self.tag.close();
@@ -188,14 +193,12 @@ impl State {
         if !self.can_accept() {
             return;
         }
-        let alone = self
-            .core
-            .draft
-            .as_ref()
-            .is_some_and(|draft| draft.chosen == 1);
-        if alone && start == Start::Now {
-            let last = self.core.downloads.keys().max().copied();
-            self.tag.about = About::Taken(last.unwrap_or(0));
+        let draft = self.core.draft.as_ref().filter(|draft| draft.chosen == 1);
+        let alone = draft.and_then(|draft| draft.items.iter().find(|item| item.chosen));
+        if let Some(item) = alone.filter(|_| start == Start::Now) {
+            let url = item.url.clone();
+            let last = self.core.downloads.keys().max().copied().unwrap_or(0);
+            self.tag.about = About::Taken { url, last };
         }
         self.accept(start);
     }
@@ -231,7 +234,7 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>) -> El {
     let draft = state.core.draft.as_deref();
     let inside = match state.tag.about {
         About::One(_) => state.tagged().map(|own| one(state, look, own)),
-        About::Offer | About::Taken(_) => draft.map(|draft| question(state, look, draft)),
+        About::Offer | About::Taken { .. } => draft.map(|draft| question(state, look, draft)),
     };
     let whole = below(space::SNUG)
         .key("tag")

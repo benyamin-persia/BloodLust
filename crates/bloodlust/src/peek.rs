@@ -154,7 +154,8 @@ fn ways(look: &Look, item: &DraftItem) -> El {
     let key = item.key;
     let row = rune::row().ml(-space::GAP).gap(space::SNUG);
     let way = |own: &str, words: &str| Button::quiet(look, own, words).with(Sign::Search);
-    if is_zip(item) {
+    // Some pages about a file have its name.
+    if is_zip(item) && !is_page(item) {
         return row.child(
             way("peek/zip", "See what is inside")
                 .on_press(move |state: &mut State| state.peek(key)),

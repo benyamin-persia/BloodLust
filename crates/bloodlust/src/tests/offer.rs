@@ -267,6 +267,19 @@ fn only_the_answer_to_the_last_question_says_what_is_in_a_zip() {
     });
 }
 
+/// Sites like to name the page about a file after it.
+#[test]
+fn a_page_with_the_name_of_a_zip_is_a_page() {
+    let mut hands = Hands::on("offer-page", LARGE);
+    hands.0.update(|state, _| {
+        let mut draft = (**state.core.draft.as_ref().unwrap()).clone();
+        draft.items[0].name = "lectures.zip".to_owned();
+        state.apply(Event::Draft(Some(draft)));
+    });
+    hands.pass();
+    assert!(hands.has("peek/deep") && !hands.has("peek/zip"));
+}
+
 #[test]
 fn the_files_of_a_page_go_into_the_dialog() {
     let mut hands = Hands::on("offer-page", LARGE);
