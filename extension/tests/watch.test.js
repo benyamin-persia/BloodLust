@@ -290,6 +290,7 @@ test("the bar over a video offers what plays there, and sends it", async () => {
 	// The address of a stream may have been renewed since the bar was drawn.
 	const older = "https://cdn.org/master.m3u8?t=0";
 	assert.deepEqual(await run({ playing: blob, take: older }), { answer: "", sent: [[stream.url, "The crypt", page]] });
+	assert.deepEqual((await run({ playing: other, take: film.url })).sent, []);
 	const gone = await run({ playing: blob, take: "https://cdn.org/else.mp4" });
 	assert.deepEqual(gone, { answer: "The page plays something else by now.", sent: [] });
 	assert.equal((await run({ playing: film.url, take: film.url }, { status: 401 })).answer, "BloodLust does not know this browser. Enter the key from its settings.");

@@ -72,7 +72,7 @@ pub(crate) async fn find(
             break;
         }
         let own = request_for(&page, request)?;
-        let within = |next: &Address| next.origin() == home.origin();
+        let within = |next: &Address| next.origin() == home.origin() && !does_something(next);
         let Ok(page) = timeout_at(end, read(http, &own, within)).await else {
             break;
         };
@@ -119,7 +119,7 @@ impl<F: Fn(&str) -> bool> Search<F> {
                 self.files.push(FoundFile { url, page });
             } else if home.is_some_and(|home| home.origin() == link.origin() && !link.is_ftp())
                 && self.pages.len() < MOST_PAGES
-                && !does_something(&url)
+                && !does_something(&link)
             {
                 self.pages.push(link);
             }
@@ -128,8 +128,9 @@ impl<F: Fn(&str) -> bool> Search<F> {
 }
 
 /// Whether opening this address may be more than reading.
-fn does_something(url: &str) -> bool {
-    let words = url.to_ascii_lowercase().replace(['-', '_'], "");
+fn does_something(address: &Address) -> bool {
+    let letters = rune_url::percent_decode_str(address.as_str()).decode_utf8_lossy();
+    let words = letters.to_ascii_lowercase().replace(['-', '_'], "");
     DEEDS.iter().any(|deed| words.contains(deed))
 }
 
@@ -355,7 +356,7 @@ mod tests {
     #[test]
     fn nobody_is_logged_out_by_the_search() {
         let from = Address::parse("https://a.org/").unwrap();
-        let page = r#"<a href="/log-out"><a href="/user?do=Sign_Out"><a href="/files/7/delete">
+        let page = r#"<a href="/log-out"><a href="/user?do=Sign_Out"><a href="/files/7/d%65lete">
             <a href="/delete/old.zip"><a href="/blog/outing">"#;
         let mut search = Search {
             is_file: |link: &str| link.contains(".zip"),

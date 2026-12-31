@@ -275,8 +275,7 @@ fn question(state: &State, look: &Look, draft: &Draft) -> El {
     let close = Button::sign(look, "tag/close", Sign::Close, "Cancel")
         .on_press(|state: &mut State| state.send(Msg::CloseDraft));
     let more = Button::quiet(look, "tag/more", "More").on_press(|state: &mut State| {
-        state.tag.close();
-        window::show();
+        state.ask_in_window();
     });
     let later = Button::plain(look, "tag/later", "Later")
         .disabled(!ready)

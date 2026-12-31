@@ -10,7 +10,7 @@ Downloads:
 
 The window:
 
-- The dialog for new links can look into a zip and lists its files, before anything of it is downloaded.
+- The dialog for new links can look into a zip and lists its files before you download it.
 - For a link to a web page it finds the files that the page leads to, and those of the pages behind it at
   the same site.
 - The menu of the chosen downloads saves their links to a file, and the dialog for new links opens such a

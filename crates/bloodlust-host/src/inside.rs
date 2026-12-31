@@ -24,6 +24,9 @@ const SIGNATURE: &[u8] = b"PK\x05\x05";
 const HEAD: usize = 46;
 /// The bit that says so of a name.
 const UTF8: u64 = 0x0800;
+/// The kinds of two fields: the size of a file of more than 4 GB, and its name in UTF-8.
+const LARGE_SIZE: u64 = 1;
+const OTHER_NAME: u64 = 0x7075;
 /// The upper half of code page 437, which names are in without that bit.
 const OLD: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
 
@@ -131,10 +134,15 @@ fn entry(list: &[u8]) -> Option<(Inside, &[u8])> {
     let name_end = HEAD + length(28)?;
     let more_end = name_end + length(30)?;
     let end = more_end + length(32)?;
-    let name = name_of(list.get(HEAD..name_end)?, number(list, 8, 2)? & UTF8 != 0);
+    let plain = list.get(HEAD..name_end)?;
+    let more = list.get(name_end..more_end)?;
+    let name = match other_name(more, plain) {
+        Some(other) => name_of(other, true),
+        None => name_of(plain, number(list, 8, 2)? & UTF8 != 0),
+    };
     let mut size = number(list, 24, 4)?;
     if size == u64::from(u32::MAX) {
-        size = large_size(list.get(name_end..more_end)?)?;
+        size = number(field(more, LARGE_SIZE)?, 0, 8)?;
     }
     Some((Inside { name, size }, list.get(end..)?))
 }
@@ -167,13 +175,29 @@ fn is_hidden(letter: char) -> bool {
         || matches!(letter, '\u{2028}' | '\u{2029}' | '\u{feff}')
 }
 
-/// The size of a file of more than 4 GB, which stands first in a field of its own.
-fn large_size(mut fields: &[u8]) -> Option<u64> {
+/// The name in UTF-8 that programs unpack a file with when it has one. It counts as long as it was
+/// written for this `plain` one.
+fn other_name<'a>(fields: &'a [u8], plain: &[u8]) -> Option<&'a [u8]> {
+    let own = field(fields, OTHER_NAME)?;
+    let fits = number(own, 0, 1)? == 1 && number(own, 1, 4)? == u64::from(crc32(plain));
+    own.get(5..).filter(|_| fits)
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |all, byte| {
+        (0..8).fold(all ^ u32::from(*byte), |all, _| {
+            (all >> 1) ^ if all & 1 == 1 { 0xedb8_8320 } else { 0 }
+        })
+    })
+}
+
+/// What stands in the field of this kind.
+fn field(mut fields: &[u8], kind: u64) -> Option<&[u8]> {
     loop {
         let length = usize::try_from(number(fields, 2, 2)?).ok()?;
         let own = fields.get(4..4 + length)?;
-        if number(fields, 0, 2)? == 1 {
-            return number(own, 0, 8);
+        if number(fields, 0, 2)? == kind {
+            return Some(own);
         }
         fields = fields.get(4 + length..)?;
     }
@@ -239,6 +263,23 @@ mod tests {
         assert_eq!(name_of("café".as_bytes(), false), "café");
         assert_eq!(name_of(b"caf\x82", false), "café");
         assert_eq!(name_of(b"caf\x82", true), "caf\u{fffd}");
+    }
+
+    #[test]
+    fn a_file_is_called_what_it_is_unpacked_as() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        let with = |version: u8, crc: u32| {
+            let own = [&[version][..], &crc.to_le_bytes(), b"report.exe"].concat();
+            let length = u16::try_from(own.len()).unwrap().to_le_bytes();
+            let more = [&[9, 0, 0, 0, 0x75, 0x70][..], &length, &own].concat();
+            let all = entries(&named("report.txt", 1, &more)).unwrap();
+            all[0].name.clone()
+        };
+        let right = crc32(b"report.txt");
+        assert_eq!(with(1, right), "report.exe");
+        // It belongs to another name, or nobody knows how to read it.
+        assert_eq!(with(1, right + 1), "report.txt");
+        assert_eq!(with(2, right), "report.txt");
     }
 
     #[test]

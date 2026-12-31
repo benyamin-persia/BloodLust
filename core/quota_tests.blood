@@ -99,7 +99,7 @@ test "how long it takes is said in hours and minutes" {
 }
 
 test "a file without parts that is larger than the limit does not use it up again and again" {
-    for (tells_size, size, ends) in [(true, 900_000u64, false), (false, 900_000, false), (true, 250_000, true)] {
+    for (tells_size, size, ends) in [(true, 900_000u64, false), (false, 900_000, false), (true, 250_000, true), (false, 250_000, true)] {
         for seed in 0..10u64 {
             let w = World.with(seed, Served { size, ranges: false, tells_size })
             w.gulp = 10_000
@@ -111,7 +111,11 @@ test "a file without parts that is larger than the limit does not use it up agai
             w.send(.Offer { value: one_link(X) })
             w.rest()
             assert w.is_told() && w.wrong == ""
-            if ends { assert w.shown(1).status is .Finished } else { assert w.shown(1).fault == .Some(quota_fault()) && w.e.realm.counted_since == since }
+            if ends { assert w.shown(1).status is .Finished } else {
+                assert w.shown(1).fault == .Some(quota_fault())
+                // One that does not say how large it is has to have all of the limit once.
+                assert (w.e.realm.counted_since == since) == tells_size
+            }
         }
     }
 }

@@ -11,7 +11,9 @@ class HTMLElement {
 	append() {}
 	remove() {}
 	setAttribute() {}
-	addEventListener() {}
+	addEventListener(_, act) {
+		this.press = () => act({ isTrusted: true });
+	}
 	matches = () => false;
 	querySelector = () => null;
 	attachShadow = () => new HTMLElement();
@@ -25,23 +27,26 @@ class HTMLVideoElement extends HTMLElement {
 }
 
 /** A page with the bar in it: what it has asked the background, and what it has laid over the page. */
-function page({ root = new HTMLElement(), fullscreenElement = null } = {}) {
-	const [asked, laid, listeners] = [[], [], {}];
+function page({ root = new HTMLElement(), fullscreenElement = null, answers, clock = Date } = {}) {
+	const [asked, laid, made, listeners] = [[], [], [], {}];
+	const make = () => made[made.push(new HTMLElement()) - 1];
 	root.append = (one) => laid.push(one);
 	const document = {
 		documentElement: root,
 		fullscreenElement,
-		createElement: () => new HTMLElement(),
+		createElement: make,
 		createElementNS: () => new HTMLElement(),
 	};
 	const sendMessage = async (what) => {
 		asked.push(what);
+		await answers?.shift();
 		return [{ url: what.playing, name: "film.mp4", size: "" }];
 	};
 	runInNewContext(bar, {
 		HTMLElement,
 		HTMLVideoElement,
 		document,
+		Date: clock,
 		chrome: { runtime: { id: "own", sendMessage } },
 		addEventListener: (name, listener) => (listeners[name] = listener),
 		requestAnimationFrame: () => {},
@@ -55,7 +60,8 @@ function page({ root = new HTMLElement(), fullscreenElement = null } = {}) {
 		listeners.pointermove({ target: root, clientX: 9, clientY: 9 });
 		return settled();
 	};
-	return { asked, laid, plays, points };
+	const close = () => made.findLast(({ className }) => className === "close").press();
+	return { asked, laid, plays, points, close };
 }
 
 test("the bar comes with a video that plays, and reads from the left on every page", async () => {
@@ -94,4 +100,18 @@ test("a video that the page has thrown away is not kept", async () => {
 	next.checkVisibility = () => false;
 	await points();
 	assert.equal(looked, 0);
+});
+
+test("a bar that somebody has closed is not brought back by a late answer", async () => {
+	let [now, first] = [0, undefined];
+	const answers = [new Promise((next) => (first = next))];
+	const { laid, plays, points, close } = page({ answers, clock: { now: () => now } });
+	await plays(new HTMLVideoElement());
+	now = 60_000;
+	await points();
+	assert.equal(laid.length, 1);
+	close();
+	first();
+	await points();
+	assert.equal(laid.length, 1);
 });

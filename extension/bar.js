@@ -120,8 +120,9 @@
 			if (asked.get(video) === own) asked.delete(video);
 			return;
 		}
-		// It may have gone on to something else meanwhile.
-		if (!choices?.length || video.currentSrc !== src) return;
+		// It may have gone on to something else meanwhile, or somebody has closed the bar that another
+		// answer has brought.
+		if (!choices?.length || video.currentSrc !== src || closed.get(video) === src) return;
 		drop();
 		shown = { video, src, ...draw(video, choices) };
 		hideAt = Date.now() + STAYS;

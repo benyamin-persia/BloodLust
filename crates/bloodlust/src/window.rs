@@ -153,7 +153,22 @@ fn last_place(name: &str, last: Option<[f64; 2]>) -> Option<(f64, f64)> {
         Prefs::at(folders.data.join(FILE)).get(name)
     };
     let [x, y] = last.or_else(saved)?;
-    is_on_screen((x, y), &displays()).then_some((x, y))
+    let screens = displays();
+    let is_there = is_on_screen((x, y), &screens) && (!cfg!(windows) || fits_all((x, y), &screens));
+    is_there.then_some((x, y))
+}
+
+/// Whether it can be seen with the scale of any of them. Windows opens a window with one that may not
+/// be that of the screen where it belongs.
+fn fits_all((x, y): (f64, f64), screens: &[Display]) -> bool {
+    screens.iter().all(|one| {
+        let as_if = |screen: &Display| Display {
+            scale: one.scale,
+            ..screen.clone()
+        };
+        let screens: Vec<_> = screens.iter().map(as_if).collect();
+        is_on_screen((x, y), &screens)
+    })
 }
 
 /// Whether the upper left of a small window can be seen there. A screen may have gone since. The
@@ -287,6 +302,9 @@ mod tests {
         // Where windows go that are hidden.
         assert!(!is_on_screen((-32_000.0, -32_000.0), &both));
         assert!(!is_on_screen((1200.0, 100.0), &[screen(0, 2.0)]));
+        let mixed = [screen(0, 2.0), screen(1920, 1.0)];
+        assert!(is_on_screen((2400.0, 300.0), &mixed) && !fits_all((2400.0, 300.0), &mixed));
+        assert!(fits_all((1000.0, 100.0), &mixed) && fits_all((2400.0, 300.0), &both));
         // Not every system says what screens there are.
         assert!(is_on_screen((5.0, 5.0), &[]));
     }

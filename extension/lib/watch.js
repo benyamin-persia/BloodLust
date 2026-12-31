@@ -101,7 +101,9 @@ export function start(api, fetch = undefined) {
 	};
 	/** Empty when BloodLust has it, or the words for why not. */
 	const takeForBar = async (message, sender) => {
-		const one = (await played(message, sender)).find(({ url }) => bare(url) === bare(message.take));
+		// A stream may have been renewed meanwhile. Two films may differ in just that part.
+		const isIt = ({ url, kind }) => url === message.take || (kind === "stream" && bare(url) === bare(message.take));
+		const one = (await played(message, sender)).find(isIt);
 		if (!one) return "The page plays something else by now.";
 		const links = await withSecrets(api, [wish(one, sender.tab.title)], {
 			page: sender.url,

@@ -133,6 +133,22 @@ fn the_files_of_a_page_are_found_and_those_of_the_pages_behind_it() {
     assert_eq!(find("/gone", false), None);
 }
 
+/// The person is known to the site, and has not asked for that.
+#[test]
+fn no_page_leads_the_search_to_a_logout() {
+    let server = Server::start(|asked, out| match &*asked.path {
+        "/" => page(out, "<a href=/next>"),
+        "/next" => {
+            out.head("302 Found", "Location: /log%6fut\nContent-Length: 0")?;
+            Ok(Then::Keep)
+        }
+        _ => page(out, "<a href=one.zip>"),
+    });
+    let found = files(request(server.url("/")), true);
+    assert_eq!(found, Some(Vec::new()));
+    assert_eq!(server.asked().len(), 2);
+}
+
 /// A page that leads to twenty others.
 fn hub() -> String {
     let links: Vec<_> = (0..20).map(|at| format!("<a href=/{at}>")).collect();

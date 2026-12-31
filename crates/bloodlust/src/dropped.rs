@@ -69,8 +69,20 @@ pub(crate) fn save_links(state: &State, ids: &[Id], tx: &mut Tx) {
     );
 }
 
+/// One line for each. `[01-20]` in a link that is there means just that, and would be twenty links when
+/// it is read again.
 fn lines_of<'a>(links: impl Iterator<Item = &'a str>) -> String {
-    links.flat_map(|link| [link, "\n"]).collect()
+    let line = |link: &str| {
+        let (kind, rest) = link.split_at(link.find("://").map_or(0, |at| at + 3));
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (server, path) = rest.split_at(end);
+        let marks = [("[", "%5B"), ("]", "%5D"), ("{", "%7B"), ("}", "%7D")];
+        let path = marks.iter().fold(path.to_owned(), |path, (mark, code)| {
+            path.replace(mark, code)
+        });
+        format!("{kind}{server}{path}\n")
+    };
+    links.map(line).collect()
 }
 
 pub(crate) fn read(state: &mut State, written: Written) {
@@ -198,6 +210,9 @@ mod tests {
         assert_eq!(text, format!("{LINK}\nhttps://b.example.org/2\n"));
         assert_eq!(of(&[("links.txt", text.as_bytes())]).text, [text]);
         assert_eq!(lines_of([].into_iter()), "");
+        let odd = "https://[::1]:8080/a[01-02].zip?b={c,d}";
+        let right = "https://[::1]:8080/a%5B01-02%5D.zip?b=%7Bc,d%7D\n";
+        assert_eq!(lines_of([odd].into_iter()), right);
     }
 
     #[test]
