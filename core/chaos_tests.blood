@@ -66,6 +66,8 @@ fn World.poke(mut w: World) {
             s.downloads.at_once = 1 + w.pick(4).to_u32()
             s.downloads.connections = 1 + w.pick(9).to_u32()
             s.downloads.retries = 1 + w.pick(5).to_u32()
+            s.downloads.quota = if w.pick(4) > 0 { 0 } else { 1 + w.pick(20) * 200_000 }
+            s.downloads.quota_hours = 1 + w.pick(3).to_u32()
             w.send(.SetSettings { value: s })
         }
         16 => w.send(.EditDownload { id, change: .Limit(w.pick(3) * 1_000) })
@@ -167,6 +169,9 @@ priv fn World.live(mut w: World, turns: u64) {
     }
     w.trouble = 0
     for i in 0..9u64 { let _ = w.web.modify(file_url(i)) { mut s => s.refuses = 0 } }
+    let free = w.window.settings[0].clone()
+    free.downloads.quota = 0
+    w.send(.SetSettings { value: free })
     w.send(.StartQueue { id: 100 })
     w.send(.StartQueue { id: 101 })
     for _ in 0..3 {
