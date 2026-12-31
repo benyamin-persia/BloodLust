@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Windows:
+
+- `bloodlust.exe` has its icon, so the taskbar and shortcuts show it.
+
 ## 1.0.1 (2026-12-29)
 
 Only repairs.
