@@ -84,14 +84,15 @@ fn body(state: &State, look: &Look, draft: &Draft, form: &Form) -> El {
                 input
             }
         });
-    let hint = if draft.problem.is_empty() {
+    let problem = form.unread.as_deref().unwrap_or(&draft.problem);
+    let hint = if problem.is_empty() {
         words(
             "Use [01-20] in a link to add twenty at once.",
             type_::SECOND,
             theme.ink_faint,
         )
     } else {
-        words(&*draft.problem, type_::SECOND, theme.wound)
+        words(problem, type_::SECOND, theme.wound)
     };
     let twins = draft
         .items

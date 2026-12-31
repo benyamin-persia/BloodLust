@@ -5,6 +5,7 @@ use bloodlust_link::protocol::{Draft, DraftEdit, Event, FoundFile, Msg, Start};
 use rune::{Key, Mods};
 
 use super::hands::Hands;
+use crate::dropped::{Written, read};
 
 const LARGE: (f32, f32) = (1600.0, 1000.0);
 
@@ -37,6 +38,32 @@ fn only_an_empty_dialog_offers_to_open_a_file() {
     });
     hands.pass();
     assert!(hands.has("offer/file"));
+}
+
+#[test]
+fn a_file_without_links_is_told_of_in_the_dialog_that_opened_it() {
+    let mut hands = Hands::on("offer-empty", LARGE);
+    let problem = "cat.png is not a text, so there are no links in it.";
+    hands.0.update(|state, _| {
+        let written = Written {
+            text: Vec::new(),
+            problem: Some(problem.to_owned()),
+        };
+        read(state, written);
+    });
+    hands.pass();
+    let told = |hands: &Hands| {
+        let all = hands.0.elements();
+        all.iter().any(|el| el.text.as_deref() == Some(problem))
+    };
+    assert!(told(&hands));
+    // The next thing that the core says of the links takes its place.
+    let empty = Event::Draft(Some(Draft::default()));
+    hands.0.update(|state, _| {
+        state.apply(empty);
+    });
+    hands.pass();
+    assert!(!told(&hands));
 }
 
 #[test]
