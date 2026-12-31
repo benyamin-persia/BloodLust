@@ -21,6 +21,20 @@ const MOST_WORK: usize = 32 * 1024 * 1024;
 /// The pages behind the first may together take so many times as long as a server may say nothing.
 const WHOLE: u32 = 4;
 
+/// A link with one of these may do what it says as soon as it is opened, and the person is known to the
+/// site. Without the marks between the words.
+const DEEDS: [&str; 9] = [
+    "logout",
+    "logoff",
+    "signout",
+    "signoff",
+    "delete",
+    "remove",
+    "unsubscribe",
+    "cancel",
+    "revoke",
+];
+
 /// In these a tag is only text.
 const WORDS: [&str; 4] = ["script", "style", "textarea", "title"];
 /// The end of `&#1114111;`, with a few zeros that nobody needs.
@@ -104,11 +118,18 @@ impl<F: Fn(&str) -> bool> Search<F> {
                 self.files.push(FoundFile { url, page });
             } else if home.is_some_and(|home| home.origin() == link.origin() && !link.is_ftp())
                 && self.pages.len() < MOST_PAGES
+                && !does_something(&url)
             {
                 self.pages.push(link);
             }
         }
     }
+}
+
+/// Whether opening this address may be more than reading.
+fn does_something(url: &str) -> bool {
+    let words = url.to_ascii_lowercase().replace(['-', '_'], "");
+    DEEDS.iter().any(|deed| words.contains(deed))
 }
 
 /// Asks for a page behind the first one. That one may have led to another host, which gets nothing
@@ -316,6 +337,24 @@ mod tests {
         search.read(&from, &format!("<base href=/{base}/>{links}"), Some(&from));
         assert!(search.kept < MOST_BYTES + 2 * base.len());
         assert_eq!(search.pages.len(), MOST_PAGES);
+    }
+
+    #[test]
+    fn nobody_is_logged_out_by_the_search() {
+        let from = Address::parse("https://a.org/").unwrap();
+        let page = r#"<a href="/log-out"><a href="/user?do=Sign_Out"><a href="/files/7/delete">
+            <a href="/delete/old.zip"><a href="/blog/outing">"#;
+        let mut search = Search {
+            is_file: |link: &str| link.contains(".zip"),
+            seen: HashSet::new(),
+            kept: 0,
+            files: Vec::new(),
+            pages: Vec::new(),
+        };
+        search.read(&from, page, Some(&from));
+        let pages: Vec<_> = search.pages.iter().map(Address::as_str).collect();
+        assert_eq!(pages, ["https://a.org/blog/outing"]);
+        assert_eq!(search.files.len(), 1);
     }
 
     /// The same link over and over takes no memory, but as much time as all others.

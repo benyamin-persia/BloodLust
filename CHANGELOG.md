@@ -1,46 +1,37 @@
 # Changelog
 
-## Unreleased
-
-Windows:
-
-- `bloodlust.exe` has its icon, so the taskbar and shortcuts show it.
-
-Window:
-
-- On Windows it shows above the others when it has a question, for example about a download from the
-  browser. It used to open behind the browser.
-- A download from the browser has a small window of its own. It asks what to do, shows the progress and
-  opens the file or its folder, while the large window stays closed. It can be turned off in the settings,
-  under Browser.
-
-- A finished file is marked as one from the network, and the virus scanner of the computer looks at it,
-  as with a browser.
-
-The window:
-
-- The menu of the chosen downloads saves their links to a file, and the dialog for new links opens such a
-  file.
-
-Downloads:
-
-- A data limit: so many gigabytes in so many hours, for all downloads together. What is left waits and
-  goes on by itself when the time is over.
-
-Browser:
-
-- A bar over a video that plays downloads it with one click. It can be turned off in the settings of the
-  extension.
+## 1.1.0 (2026-12-31)
 
 Downloads:
 
 - Files on FTP servers are downloaded like all others, in several parts and with a pause.
+- A data limit: so many gigabytes in so many hours, for all downloads together. What is left waits and
+  goes on by itself when the time is over.
 
-Window:
+The window:
 
 - The dialog for new links can look into a zip and lists its files, before anything of it is downloaded.
 - For a link to a web page it finds the files that the page leads to, and those of the pages behind it at
   the same site.
+- The menu of the chosen downloads saves their links to a file, and the dialog for new links opens such a
+  file.
+- A small window can ask about a download from the browser, show its progress, and open the file or its
+  folder. It is turned on in the settings, under Browser.
+
+Windows:
+
+- `bloodlust.exe` has its icon, so the taskbar and shortcuts show it.
+- The window shows above the others when it has a question, for example about a download from the browser.
+  It used to open behind the browser.
+- A finished file is marked as one from the network, and the virus scanner of the computer looks at it,
+  as with a browser.
+
+The extension:
+
+- A bar over a video that plays can download it with one click. It is turned on in the settings of the
+  extension.
+
+Thanks to iamtyroon, who built these.
 
 ## 1.0.1 (2026-12-29)
 
