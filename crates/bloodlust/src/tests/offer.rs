@@ -5,6 +5,7 @@ use bloodlust_link::protocol::{Draft, DraftEdit, Event, FoundFile, Msg, Start};
 use rune::{Key, Mods};
 
 use super::hands::Hands;
+use crate::bridge::Bridge;
 
 const LARGE: (f32, f32) = (1600.0, 1000.0);
 
@@ -258,4 +259,23 @@ fn the_files_of_a_page_go_into_the_dialog() {
     let found = files.clone();
     hands.0.update(|state, _| state.found_files(1, Some(found)));
     assert_eq!(last(&mut hands), Some(Msg::OfferFound { key, files }));
+}
+
+/// The number of the question for which somebody still looks.
+fn awaited(hands: &Hands) -> Option<u64> {
+    match hands.0.state.bridge.as_ref() {
+        Some(Bridge::Off(off)) => off.awaited.get(),
+        _ => None,
+    }
+}
+
+#[test]
+fn nobody_looks_for_a_dialog_that_is_closed() {
+    let mut hands = Hands::on("offer-page", LARGE);
+    hands.press("peek/deep");
+    assert_eq!(awaited(&hands), Some(1));
+    hands.0.update(|state, _| {
+        state.apply(Event::Draft(None));
+    });
+    assert_eq!(awaited(&hands), None);
 }

@@ -5,9 +5,10 @@
 //! empties it at the start of its next frame. Nothing here looks at a clock, so a resting app
 //! rests.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use bloodlust_host::door::{Door, Knock};
@@ -67,6 +68,7 @@ pub(crate) enum Bridge {
 pub(crate) struct Off {
     sent: RefCell<Vec<Msg>>,
     heard: RefCell<VecDeque<Incoming>>,
+    pub(crate) awaited: Cell<Option<u64>>,
 }
 
 pub(crate) struct Live {
@@ -80,6 +82,8 @@ pub(crate) struct Live {
 
 struct Inbox {
     items: Mutex<VecDeque<Incoming>>,
+    /// The number of the question about a link whose answer the window waits for, or 0.
+    awaited: AtomicU64,
     wake: Waker,
 }
 
@@ -89,6 +93,7 @@ impl Bridge {
     pub(crate) fn start(folders: Result<Folders, String>, wake: Waker) -> Self {
         let inbox = Arc::new(Inbox {
             items: Mutex::default(),
+            awaited: AtomicU64::new(0),
             wake,
         });
         let door = folders.as_ref().ok();
@@ -134,6 +139,18 @@ impl Bridge {
                 }
             }
             Self::Off(off) => off.sent.borrow_mut().push(message),
+        }
+    }
+
+    /// Which question about what is behind a link still wants its answer. Nobody looks further for
+    /// the others.
+    pub(crate) fn waits_for(&self, number: Option<u64>) {
+        match self {
+            Self::Live(live) => {
+                let number = number.unwrap_or(0);
+                live.inbox.awaited.store(number, Ordering::Relaxed);
+            }
+            Self::Off(off) => off.awaited.set(number),
         }
     }
 
@@ -233,9 +250,10 @@ impl Live {
                     endings,
                 } = call
                 {
-                    let inbox = Arc::clone(&inbox);
+                    let (inbox, window) = (Arc::clone(&inbox), Arc::clone(&inbox));
                     let is_file = move |link: &str| is_file_with(link, &endings);
-                    host.find_files(request, deep, is_file, move |files| {
+                    let is_wanted = move || window.awaited.load(Ordering::Relaxed) == number;
+                    host.find_files(request, deep, is_file, is_wanted, move |files| {
                         inbox.put(Incoming::Found(number, files));
                     });
                     answer(HostReply::Done);
@@ -335,7 +353,7 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use bloodlust_link::protocol::Pulse;
 
@@ -347,8 +365,12 @@ mod tests {
         let wake: Waker = Arc::new(move || {
             count.fetch_add(1, Ordering::Relaxed);
         });
-        let items = Mutex::default();
-        (Inbox { items, wake }, woken)
+        let inbox = Inbox {
+            items: Mutex::default(),
+            awaited: AtomicU64::new(0),
+            wake,
+        };
+        (inbox, woken)
     }
 
     #[test]

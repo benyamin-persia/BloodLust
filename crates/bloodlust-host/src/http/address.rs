@@ -19,9 +19,14 @@ impl Address {
         Self::check(Url::parse(&with_ascii_host(text.trim())))
     }
 
-    /// Where a redirect leads. Servers write whole addresses and parts of them.
+    /// Where a link on a page leads. There are whole addresses and parts of them.
+    pub(crate) fn lead(&self, link: &str) -> Result<Self> {
+        Self::check(self.url.join(&with_ascii_host(link.trim())))
+    }
+
+    /// The same for a redirect.
     pub(crate) fn join(&self, location: &str) -> Result<Self> {
-        let next = Self::check(self.url.join(&with_ascii_host(location.trim())))?;
+        let next = self.lead(location)?;
         if next.is_ftp() {
             return Err(trouble(TroubleKind::Address, "it leads out of the web"));
         }

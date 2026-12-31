@@ -87,7 +87,15 @@ impl State {
         let number = self.peeks;
         let found = Found::Looking;
         self.peek = Some(Peek { key, number, found });
+        self.tell_awaited();
         number
+    }
+
+    /// Whoever looks for the answer hears whether somebody still waits for it.
+    pub(crate) fn tell_awaited(&self) {
+        if let Some(bridge) = &self.bridge {
+            bridge.waits_for(self.peek.as_ref().map(|own| own.number));
+        }
     }
 
     /// The answer to one question. Another one may have been asked since.

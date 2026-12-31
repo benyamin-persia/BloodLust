@@ -76,6 +76,7 @@ impl State {
             self.missed = None;
             self.menu = self.menu.take().filter(|menu| !menu.is_of_offer());
         }
+        self.tell_awaited();
     }
 
     pub(crate) fn edit_draft(&self, edit: DraftEdit) {

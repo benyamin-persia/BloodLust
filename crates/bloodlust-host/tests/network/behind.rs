@@ -1,5 +1,6 @@
 //! What is behind a link: the files in a zip, and those that pages lead to.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -96,9 +97,15 @@ fn files(request: Request, deep: bool) -> Option<Vec<(String, String)>> {
     let (tell, told) = channel();
     let host = rig.host.as_ref().unwrap();
     let is_file = |link: &str| link.contains(".zip");
-    host.find_files(request, deep, is_file, move |found| {
-        tell.send(found).unwrap();
-    });
+    host.find_files(
+        request,
+        deep,
+        is_file,
+        || true,
+        move |found| {
+            tell.send(found).unwrap();
+        },
+    );
     let found = told.recv_timeout(SOON).unwrap()?;
     Some(found.into_iter().map(|own| (own.url, own.page)).collect())
 }
@@ -124,6 +131,64 @@ fn the_files_of_a_page_are_found_and_those_of_the_pages_behind_it() {
     assert_eq!(find("/", true), urls(&both));
     assert_eq!(find("/far", false), urls(&[("/three.zip", "/far")]));
     assert_eq!(find("/gone", false), None);
+}
+
+/// A page that leads to twenty others.
+fn hub() -> String {
+    let links: Vec<_> = (0..20).map(|at| format!("<a href=/{at}>")).collect();
+    links.join(" ")
+}
+
+#[test]
+fn nobody_goes_on_when_the_dialog_is_closed() {
+    let is_open = Arc::new(AtomicBool::new(true));
+    let own = Arc::clone(&is_open);
+    let server = Server::start(move |asked, out| {
+        // The third question comes while somebody closes it.
+        if asked.count == 2 {
+            own.store(false, Ordering::SeqCst);
+        }
+        page(out, &hub())
+    });
+    let rig = Rig::new();
+    let (tell, told) = channel();
+    rig.host.as_ref().unwrap().find_files(
+        request(server.url("/")),
+        true,
+        |_| false,
+        move || is_open.load(Ordering::SeqCst),
+        move |found| tell.send(found).unwrap(),
+    );
+    assert_eq!(told.recv_timeout(SOON).unwrap(), Some(Vec::new()));
+    assert_eq!(server.asked().len(), 3);
+}
+
+#[test]
+fn slow_pages_do_not_add_up() {
+    let server = Server::start(|asked, out| match &*asked.path {
+        "/" => page(out, &format!("<a href=one.zip> {}", hub())),
+        _ => out.stall(),
+    });
+    let rig = Rig::with(Network {
+        patience: 1,
+        ..network()
+    });
+    let (tell, told) = channel();
+    let is_file = |link: &str| link.contains(".zip");
+    let ask = request(server.url("/"));
+    let host = rig.host.as_ref().unwrap();
+    host.find_files(
+        ask,
+        true,
+        is_file,
+        || true,
+        move |found| {
+            tell.send(found).unwrap();
+        },
+    );
+    // What was found until then is told all the same.
+    let found = told.recv_timeout(Duration::from_secs(12)).unwrap();
+    assert_eq!(found.unwrap().len(), 1);
 }
 
 #[test]
