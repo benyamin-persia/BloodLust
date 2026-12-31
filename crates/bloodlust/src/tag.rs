@@ -7,15 +7,15 @@ use bloodlust_host::system::{middle_of_screen, to_the_top};
 use bloodlust_link::protocol::{
     Download, Draft, DraftEdit, DraftItem, Event, Id, Msg, Start, Status,
 };
-use rune::{Cx, El, SharedWindowSpec, Tx, WindowHandle, WindowOptions};
+use rune::{CloseResponse, Cx, El, SharedWindowSpec, Tx, WindowHandle, WindowOptions};
 
 use crate::app::State;
-use crate::dialogs::offer::known;
+use crate::dialogs::offer::{known, lack};
 use crate::figures;
 use crate::keys::Command;
 use crate::list::is_measured;
 use crate::pages::blades::state_of;
-use crate::view::{around, zoom};
+use crate::view::{around, at_hand, zoom};
 use crate::{window, words};
 
 pub(crate) const SIZE: (f32, f32) = (420.0, 196.0);
@@ -28,6 +28,8 @@ const STEEL: f32 = 16.0;
 #[derive(Default)]
 pub(crate) struct Tag {
     window: Option<WindowHandle>,
+    /// How large everything in it is drawn.
+    part: f32,
     /// The browser has sent a link, and the core has not said yet what it is.
     awaited: bool,
     /// It opens with the next frame.
@@ -60,6 +62,15 @@ impl Tag {
         }
         self.about = About::Offer;
     }
+
+    /// The large window goes on with new links. One that shows a download stays.
+    pub(crate) fn give_way(&mut self) {
+        self.awaited = false;
+        self.called = false;
+        if !matches!(self.about, About::One(_)) {
+            self.close();
+        }
+    }
 }
 
 impl State {
@@ -71,8 +82,14 @@ impl State {
         if small && !busy && self.missed.is_none() {
             self.tag.awaited = true;
         } else {
-            window::show();
+            self.ask_in_window();
         }
+    }
+
+    /// The question about new links is in the large window from here on.
+    pub(crate) fn ask_in_window(&mut self) {
+        self.tag.give_way();
+        window::show();
     }
 
     /// Whether the question about new links is in the small window, and not in the large one.
@@ -110,25 +127,53 @@ impl State {
             self.tag.about = new.map_or(About::Offer, |id| About::One(*id));
             self.tag.told = false;
         }
+        let part = zoom(self);
+        let size = (SIZE.0 * part, SIZE.1 * part);
         if std::mem::take(&mut self.tag.called) {
             if !self.tag.is_there() {
-                let part = zoom(self);
-                let size = (SIZE.0 * part, SIZE.1 * part);
                 self.tag.window = Some(tx.open_shared_window(spec(size)));
+                self.tag.part = part;
             }
             to_the_top(TITLE);
         }
         if !self.tag.is_there() {
             return;
         }
+        // The large window says what has happened, and nothing here can be answered any more.
+        if self.dead.is_some() {
+            self.tag.close();
+            window::show();
+            return;
+        }
+        let changed = (self.tag.part - part).abs() > 0.001;
+        if let Some(window) = self.tag.window.as_ref().filter(|_| changed) {
+            window.set_size_limits(Some(size), Some(size));
+            window.resize_instant(size);
+            self.tag.part = part;
+        }
         let own = self.tagged().map(|own| own.status);
         if own == Some(Status::Finished) && !self.tag.told {
             self.tag.told = true;
             to_the_top(TITLE);
         }
-        if own.is_none() && self.core.draft.is_none() {
+        let over = match self.tag.about {
+            About::One(_) => own.is_none(),
+            About::Offer | About::Taken(_) => self.core.draft.is_none(),
+        };
+        if over {
             self.tag.close();
         }
+    }
+
+    /// Closed in a way that the system has. The question goes with its links, and the window
+    /// when the core has let them go: the large one would ask about them until then.
+    fn may_close_tag(&mut self, _: &mut Tx) -> CloseResponse {
+        if matches!(self.tag.about, About::One(_)) {
+            self.tag.close();
+            return CloseResponse::Close;
+        }
+        self.send(Msg::CloseDraft);
+        CloseResponse::Defer
     }
 
     /// The download that it is about.
@@ -165,6 +210,7 @@ fn spec(size: (f32, f32)) -> SharedWindowSpec<State> {
         .options(options)
         .open_inactive()
         .poll(State::poll)
+        .on_close_request(State::may_close_tag)
         .on_placement(|_, placement, _| {
             window::note_tag(&placement);
             false
@@ -180,11 +226,12 @@ pub(crate) fn view(state: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(zoom(state));
     let look = &state.look_of(&around(cx));
     cx.reduced_motion(look.motion.is_reduced());
+    at_hand(look, cx);
     let theme = &look.theme;
-    let inside = match (state.tagged(), state.core.draft.as_deref()) {
-        (Some(own), _) => Some(one(state, look, own)),
-        (None, Some(draft)) => Some(question(state, look, draft)),
-        (None, None) => None,
+    let draft = state.core.draft.as_deref();
+    let inside = match state.tag.about {
+        About::One(_) => state.tagged().map(|own| one(state, look, own)),
+        About::Offer | About::Taken(_) => draft.map(|draft| question(state, look, draft)),
     };
     let whole = below(space::SNUG)
         .key("tag")
@@ -211,7 +258,7 @@ fn foot(buttons: impl IntoIterator<Item = El>) -> El {
 
 /// The words of a quiet button begin where all others do.
 fn flush(button: El) -> El {
-    rune::row().ml(-space::GAP).child(button)
+    rune::row().key("quiet").ml(-space::GAP).child(button)
 }
 
 fn name(look: &Look, name: &str) -> El {
@@ -240,25 +287,34 @@ fn question(state: &State, look: &Look, draft: &Draft) -> El {
     } else {
         "Download these files?"
     };
-    let (title, facts) = match &*draft.items {
-        [only] => {
-            let facts = beside(space::SNUG)
-                .w_full()
-                .h(space::LINE)
-                .child(known(state, look, only))
-                .children(quality(look, only));
-            (only.name.clone(), facts)
-        }
+    let units = state.units();
+    let (title, size, quality) = match &*draft.items {
+        [only] => (
+            only.name.clone(),
+            known(state, look, only),
+            quality(look, only),
+        ),
         many => {
-            let size = state.units().size(draft.size);
-            let size = line(size, type_::SECOND, look.theme.ink_soft);
-            (figures::count(many.len(), "link", "links"), size)
+            let size = line(units.size(draft.size), type_::SECOND, look.theme.ink_soft);
+            (figures::count(many.len(), "link", "links"), size, None)
         }
     };
+    let size = match lack(state, draft) {
+        Some(lack) => line(&*lack, type_::SECOND, look.theme.wound).help_when_truncated(&*lack),
+        None => size,
+    };
+    let facts = beside(space::SNUG)
+        .w_full()
+        .h(space::LINE)
+        .child(size)
+        .children(quality);
     below(space::SNUG)
         .key("question")
         .w_full()
         .h_full()
+        .role("dialog")
+        .label(ask)
+        .modal(false, |state: &mut State| state.send(Msg::CloseDraft))
         .child(head(look, Sign::Link, ask, close))
         .child(name(look, &title))
         .child(facts)
@@ -321,7 +377,7 @@ fn one(state: &State, look: &Look, own: &Download) -> El {
     };
     let close = Button::sign(look, "tag/close", Sign::Close, "Close")
         .on_press(|state: &mut State| state.tag.close());
-    let gap = rune::el().grow(1.0);
+    let gap = rune::el().key("gap").grow(1.0);
     let does = |key: &str, words: &str, command: Command| {
         let button = if command == Command::Open {
             Button::main(look, key, words)
@@ -354,6 +410,7 @@ fn one(state: &State, look: &Look, own: &Download) -> El {
         .key("one")
         .w_full()
         .h_full()
+        .on_escape(|state: &mut State, _: &mut Tx| state.tag.close())
         .child(head(look, Sign::Document, status, close))
         .child(name(look, &own.name))
         .child(steel)

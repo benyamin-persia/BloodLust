@@ -57,7 +57,8 @@ impl Form {
 
 impl State {
     /// Opens the dialog, empty or with a text that may have links in it.
-    pub(crate) fn offer(&self, via: Via, text: impl Into<String>) {
+    pub(crate) fn offer(&mut self, via: Via, text: impl Into<String>) {
+        self.tag.give_way();
         self.send(Msg::Offer(Offer {
             via,
             text: text.into(),

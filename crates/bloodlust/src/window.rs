@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bloodlust_host::system::to_the_top;
 use rune::prefs::Prefs;
-use rune::{App, AppHandle, Tx, WindowPlacement};
+use rune::{App, AppHandle, Display, Tx, WindowPlacement, displays};
 
 use crate::app::State;
 use crate::start;
@@ -153,7 +153,22 @@ fn last_place(name: &str, last: Option<[f64; 2]>) -> Option<(f64, f64)> {
         Prefs::at(folders.data.join(FILE)).get(name)
     };
     let [x, y] = last.or_else(saved)?;
-    Some((x, y))
+    is_on_screen((x, y), &displays()).then_some((x, y))
+}
+
+/// Whether the upper left of a small window can be seen there. A screen may have gone since. The
+/// place says nothing about its scale, so any screen that fits will do.
+fn is_on_screen((x, y): (f64, f64), screens: &[Display]) -> bool {
+    const GRIP: f64 = 40.0;
+    let within = |at: f64, start: i32, length: u32, scale: f64| {
+        let start = f64::from(start) / scale;
+        at + GRIP > start && at + GRIP < start + f64::from(length) / scale
+    };
+    let mut fitting = screens.iter().filter(|screen| {
+        within(x, screen.position.0, screen.size.0, screen.scale)
+            && within(y, screen.position.1, screen.size.1, screen.scale)
+    });
+    screens.is_empty() || fitting.next().is_some()
 }
 
 /// Whether nobody has used the program with this data yet.
@@ -253,6 +268,27 @@ mod tests {
             ..some()
         });
         assert_eq!(LAST.take(), Some(some()));
+    }
+
+    #[test]
+    fn a_small_window_does_not_come_back_on_a_screen_that_is_gone() {
+        let screen = |x: i32, scale: f64| Display {
+            id: None,
+            name: None,
+            position: (x, 0),
+            size: (1920, 1080),
+            scale,
+            primary: x == 0,
+        };
+        let both = [screen(0, 1.0), screen(1920, 1.0)];
+        assert!(is_on_screen((2400.0, 300.0), &both));
+        assert!(!is_on_screen((2400.0, 300.0), &both[..1]));
+        assert!(is_on_screen((-10.0, -10.0), &both));
+        // Where windows go that are hidden.
+        assert!(!is_on_screen((-32_000.0, -32_000.0), &both));
+        assert!(!is_on_screen((1200.0, 100.0), &[screen(0, 2.0)]));
+        // Not every system says what screens there are.
+        assert!(is_on_screen((5.0, 5.0), &[]));
     }
 
     #[test]

@@ -534,6 +534,14 @@ fn more(state: &State, look: &Look, draft: &Draft, form: &Form) -> El {
     .children(checksum)
 }
 
+/// The words for links that need more room than there is.
+pub(crate) fn lack(state: &State, draft: &Draft) -> Option<String> {
+    let free = draft.free.filter(|free| *free < draft.size)?;
+    let units = state.units();
+    let (size, free) = (units.size(draft.size), units.size(free));
+    Some(format!("{size}, but only {free} free"))
+}
+
 /// How much it is, and whether there is room for it, or what is wrong.
 fn room(state: &State, look: &Look, draft: &Draft) -> El {
     let theme = &look.theme;
@@ -544,10 +552,7 @@ fn room(state: &State, look: &Look, draft: &Draft) -> El {
     let (told, ink) = match (size, draft.free) {
         _ if let Some(wrong) = state.wrong_in_form() => (wrong.words().to_owned(), theme.wound),
         _ if let Some(name) = missed => (args::no_queue(name), theme.wound),
-        (Some(size), Some(free)) if free < size => {
-            let told = format!("{}, but only {} free", units.size(size), units.size(free));
-            (told, theme.wound)
-        }
+        _ if let Some(lack) = lack(state, draft) => (lack, theme.wound),
         (Some(size), Some(free)) => (format!("{} free", units.part(size, free)), theme.ink_soft),
         (Some(size), None) => (units.size(size), theme.ink_soft),
         (None, Some(free)) => (format!("{} free", units.size(free)), theme.ink_soft),
