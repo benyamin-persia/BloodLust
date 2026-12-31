@@ -122,7 +122,8 @@ fn app(poll: fn(&mut State, f64, &mut Tx) -> bool) -> App<State> {
     .on_quit(|state, _| {
         window::leave();
         state.desk.tray = None;
-        drop(state.bridge.take());
+        let files = state.last_files();
+        state.tell_origins(files);
         state.desk.finish();
         state.desk = Desk::default();
     })

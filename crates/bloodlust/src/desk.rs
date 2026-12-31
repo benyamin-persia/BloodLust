@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 
 use bloodlust_host::awake::Awake;
 use bloodlust_host::{notify, sound, system};
-use bloodlust_link::protocol::{Category, Download, Id, Settings, Status, Tone, Via};
+use bloodlust_link::protocol::{Category, Download, Event, Id, Omen, Settings, Status, Tone, Via};
 use rune::{ClipboardContent, CloseResponse, Tx};
 
 use crate::app::State;
 use crate::args::is_link;
+use crate::bridge::{Bridge, Incoming};
 use crate::figures;
 use crate::sounds;
 use crate::tray::Sign;
@@ -54,6 +55,11 @@ impl Desk {
             std::thread::sleep(Duration::from_millis(20));
         }
         self.marking.clear();
+    }
+
+    /// Nothing that was taken from the list can finish any more.
+    pub(crate) fn nothing_runs(&mut self) {
+        self.left.clear();
     }
 }
 
@@ -143,12 +149,7 @@ impl State {
 
     /// Says what came to an end, where a person who looks elsewhere notices it.
     pub(crate) fn announce(&mut self, ends: &Ends) {
-        let found = ends.finished.iter();
-        let files = found
-            .filter_map(|id| self.core.downloads.get(id))
-            .map(|one| (Path::new(&one.folder).join(&one.name), one.url.clone()))
-            .collect();
-        self.tell_origins(files);
+        self.tell_origins(self.files_of(&ends.finished));
         let Some(settings) = self.core.settings.as_ref().filter(|_| self.desk.there) else {
             return;
         };
@@ -171,6 +172,33 @@ impl State {
                 std::thread::spawn(move || notify::post(title, &body, &id));
             }
         }
+    }
+
+    /// These files, and where they are from.
+    fn files_of(&self, ids: &[Id]) -> Vec<(PathBuf, String)> {
+        let found = ids.iter().filter_map(|id| self.core.downloads.get(id));
+        let file = |one: &Arc<Download>| Path::new(&one.folder).join(&one.name);
+        found.map(|one| (file(one), one.url.clone())).collect()
+    }
+
+    /// Ends the core. The files are those that it finished since the window last heard of it.
+    pub(crate) fn last_files(&mut self) -> Vec<(PathBuf, String)> {
+        let mut files = Vec::new();
+        for incoming in self.bridge.take().map_or_default(Bridge::end) {
+            match incoming {
+                Incoming::Event(Event::Downloads { changed, gone }) => {
+                    let ends = ends(&self.core.downloads, &changed);
+                    self.leaves(&gone);
+                    self.core.apply(Event::Downloads { changed, gone });
+                    files.extend(self.files_of(&ends.finished));
+                }
+                Incoming::Event(Event::Omen(Omen::Finished { id, name })) => {
+                    files.extend(self.finished_after_all(id, &name));
+                }
+                _ => {}
+            }
+        }
+        files
     }
 
     /// Lets the system know that these files are from the network.
@@ -314,7 +342,7 @@ pub(crate) fn is_file_with<'a>(link: &str, endings: impl IntoIterator<Item = &'a
 
 #[cfg(test)]
 mod tests {
-    use bloodlust_link::protocol::{Event, Pulse};
+    use bloodlust_link::protocol::Pulse;
     use rune::Env;
 
     use super::*;
@@ -400,6 +428,51 @@ mod tests {
         assert_eq!(state.finished_after_all(1, "a.zip"), Some(wanted));
         assert_eq!(state.finished_after_all(1, "a.zip"), None);
         assert_eq!(state.finished_after_all(2, "b.zip"), None);
+    }
+
+    fn list(changed: Vec<Download>, gone: Vec<Id>) -> Event {
+        Event::Downloads { changed, gone }
+    }
+
+    /// Whoever cancels a hundred thousand downloads has no use for them any more.
+    #[test]
+    fn what_was_cancelled_is_forgotten_when_nothing_runs() {
+        let mut state = State::new();
+        state.apply(list(vec![of(1, Status::Running)], Vec::new()));
+        state.apply(list(Vec::new(), vec![1]));
+        assert_eq!(state.desk.left.len(), 1);
+        state.apply(Event::Pulse(Pulse::default()));
+        assert!(state.desk.left.is_empty());
+    }
+
+    /// The window does not listen any more then, and the next start takes them for old ones.
+    #[test]
+    fn a_file_that_finishes_while_the_program_ends_is_not_forgotten() {
+        let mut state = State::new();
+        let own = |id, status| Download {
+            name: format!("{id}.zip"),
+            ..of(id, status)
+        };
+        let all = vec![own(1, Status::Finishing), own(2, Status::Finishing)];
+        state.apply(list(all, Vec::new()));
+        let bridge = Bridge::off();
+        let finished = |id: Id| {
+            let name = format!("{id}.zip");
+            Event::Omen(Omen::Finished { id, name })
+        };
+        for event in [
+            list(Vec::new(), vec![2]),
+            finished(2),
+            finished(1),
+            list(vec![own(1, Status::Finished)], Vec::new()),
+        ] {
+            bridge.say(Incoming::Event(event));
+        }
+        state.bridge = Some(bridge);
+        let files = state.last_files().into_iter().map(|(file, _)| file);
+        let files: Vec<_> = files.collect();
+        assert_eq!(files, [Path::new("2.zip"), Path::new("1.zip")]);
+        assert!(state.bridge.is_none());
     }
 
     #[test]

@@ -533,6 +533,9 @@ impl State {
                 let now = Arc::clone(&self.core.pulse);
                 let units = self.units();
                 self.moves.pulse(&now, &self.core.downloads, units);
+                if now.running == 0 {
+                    self.desk.nothing_runs();
+                }
                 let other = (was.running, was.waiting) != (now.running, now.waiting);
                 if other {
                     self.stay_awake();

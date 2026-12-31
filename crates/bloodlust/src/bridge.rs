@@ -162,6 +162,18 @@ impl Bridge {
         }
     }
 
+    /// Ends the core, and gives back all that nobody has heard yet. Files get their names until the last
+    /// moment.
+    pub(crate) fn end(self) -> Vec<Incoming> {
+        match self {
+            Self::Live(live) => {
+                drop(live.core.take());
+                lock(&live.inbox.items).drain(..).collect()
+            }
+            Self::Off(off) => off.heard.into_inner().into(),
+        }
+    }
+
     /// Starts the core again after [`Incoming::Died`].
     pub(crate) fn restart(&self) {
         if let Self::Live(live) = self {
