@@ -32,6 +32,10 @@ Browser:
 - A bar over a video that plays downloads it with one click. It can be turned off in the settings of the
   extension.
 
+Downloads:
+
+- Files on FTP servers are downloaded like all others, in several parts and with a pause.
+
 ## 1.0.1 (2026-12-29)
 
 Only repairs.

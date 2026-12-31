@@ -5,6 +5,7 @@
 mod address;
 mod body;
 mod dial;
+mod ftp;
 mod head;
 mod pool;
 mod proxy;
@@ -12,6 +13,7 @@ mod trust;
 mod wire;
 
 use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -68,6 +70,9 @@ pub(crate) enum Part {
     From(u64, Option<u64>),
 }
 
+/// A question under way. It is on the heap, because the threads here have small stacks.
+pub(crate) type Asking<'a> = Pin<Box<dyn Future<Output = Result<Reply>> + Send + 'a>>;
+
 pub(crate) struct Reply {
     pub(crate) answer: Answer,
     /// What came, when it is a part.
@@ -112,6 +117,9 @@ impl Http {
     pub(crate) async fn ask(&self, request: &Request, part: Part) -> Result<Reply> {
         let net = Arc::clone(&lock(&self.net));
         let first = Address::parse(&request.url)?;
+        if first.is_ftp() {
+            return ftp::ask(&net, request, part, &first).await;
+        }
         let mut to = first.clone();
         for _ in 0..=MAX_REDIRECTS {
             let question = question(&net.network, request, part, &first, &to);

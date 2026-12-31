@@ -40,6 +40,35 @@ pub(crate) async fn dial(to: &Address, proxies: &Proxies, trust: &Trust) -> Resu
         .unwrap_or_else(|_| Err(trouble(TroubleKind::Silence, "no connection in time")))
 }
 
+/// A connection that carries whatever is written into it, for those who do not speak HTTP.
+pub(crate) async fn tunnel_raw(to: &Address, proxies: &Proxies, trust: &Trust) -> Result<Wire> {
+    timeout(PATIENCE, reach_raw(to, proxies, trust))
+        .await
+        .unwrap_or_else(|_| Err(trouble(TroubleKind::Silence, "no connection in time")))
+}
+
+async fn reach_raw(to: &Address, proxies: &Proxies, trust: &Trust) -> Result<Wire> {
+    match proxies.route(to).await? {
+        Route::Direct => Ok(Wire::Plain(connect(to.host(), to.port()).await?)),
+        Route::Socks { host, port, login } => {
+            let mut stream = at_proxy(connect(&host, port).await)?;
+            at_proxy(socks(&mut stream, to, login.as_ref()).await)?;
+            Ok(Wire::Plain(stream))
+        }
+        Route::Http(proxy, login) => {
+            let login = login.map_or_default(|login| basic(&login));
+            let mut stream = at_proxy(connect(proxy.host(), proxy.port()).await)?;
+            if !proxy.https() {
+                at_proxy(tunnel(&mut stream, to, &login).await)?;
+                return Ok(Wire::Plain(stream));
+            }
+            let mut stream = at_proxy(secure(stream, &proxy, trust).await)?;
+            at_proxy(tunnel(&mut stream, to, &login).await)?;
+            Ok(Wire::Tls(Box::new(stream)))
+        }
+    }
+}
+
 async fn reach(to: &Address, proxies: &Proxies, trust: &Trust) -> Result<Dialled> {
     let direct = |wire| Dialled { wire, proxy: None };
     let stream = match proxies.route(to).await? {
@@ -187,11 +216,12 @@ async fn tunnel(
     let failed = |error: io::Error| network(&error);
     stream.write_all(ask.as_bytes()).await.map_err(failed)?;
     stream.flush().await.map_err(failed)?;
-    // The server stays silent until it is spoken to, so nothing is read here but the answer.
+    // Some servers speak first, and what they say may come together with the answer of the proxy. So
+    // not one byte is read behind the empty line.
     let mut head = [0; 8192];
     let mut length = 0;
     loop {
-        let room = head.get_mut(length..).unwrap_or_default();
+        let room = head.get_mut(length..=length).unwrap_or_default();
         let read = stream.read(room).await.map_err(failed)?;
         length += read;
         let text = head.get(..length).unwrap_or_default();
