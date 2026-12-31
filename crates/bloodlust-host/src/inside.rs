@@ -141,18 +141,30 @@ fn entry(list: &[u8]) -> Option<(Inside, &[u8])> {
 
 /// Many programs write UTF-8 and do not say so. A name in the old way is hardly ever UTF-8 by chance.
 fn name_of(bytes: &[u8], is_new: bool) -> String {
-    match str::from_utf8(bytes) {
-        Ok(name) => name.to_owned(),
-        Err(_) if is_new => String::from_utf8_lossy(bytes).into_owned(),
-        Err(_) => bytes.iter().map(|byte| old_letter(*byte)).collect(),
-    }
+    let name = match str::from_utf8(bytes) {
+        Err(_) if !is_new => old_name(bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    name.replace(is_hidden, "\u{fffd}")
 }
 
-fn old_letter(byte: u8) -> char {
-    let upper = byte.checked_sub(128).map(usize::from);
-    upper
-        .and_then(|at| OLD.chars().nth(at))
-        .unwrap_or(char::from(byte))
+fn old_name(bytes: &[u8]) -> String {
+    let old: Vec<char> = OLD.chars().collect();
+    let letter = |byte: &u8| {
+        let upper = byte.checked_sub(128).map(usize::from);
+        let letter = upper.and_then(|at| old.get(at).copied());
+        letter.unwrap_or(char::from(*byte))
+    };
+    bytes.iter().map(letter).collect()
+}
+
+/// What nobody sees, and marks that turn the reading direction around to hide an ending. The core
+/// takes the same ones out of the names of files.
+fn is_hidden(letter: char) -> bool {
+    letter.is_control()
+        || matches!(letter, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        || matches!(letter, '\u{200e}' | '\u{200f}' | '\u{61c}')
+        || matches!(letter, '\u{2028}' | '\u{2029}' | '\u{feff}')
 }
 
 /// The size of a file of more than 4 GB, which stands first in a field of its own.
@@ -227,6 +239,19 @@ mod tests {
         assert_eq!(name_of("café".as_bytes(), false), "café");
         assert_eq!(name_of(b"caf\x82", false), "café");
         assert_eq!(name_of(b"caf\x82", true), "caf\u{fffd}");
+    }
+
+    #[test]
+    fn a_name_cannot_hide_what_it_is() {
+        // Some of these turn the reading direction around, and `gpj.exe` would look like `exe.jpg`.
+        for hidden in [
+            "\u{202e}", "\u{2066}", "\u{200f}", "\n", "\u{1b}", "\u{85}", "\u{2028}",
+        ] {
+            let name = format!("a{hidden}gpj.exe");
+            assert_eq!(name_of(name.as_bytes(), true), "a\u{fffd}gpj.exe");
+        }
+        assert_eq!(name_of(b"\x82\x07", false), "é\u{fffd}");
+        assert_eq!(name_of("ガ/עברית.txt".as_bytes(), true), "ガ/עברית.txt");
     }
 
     #[test]
